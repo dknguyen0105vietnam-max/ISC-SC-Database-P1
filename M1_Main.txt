@@ -1,0 +1,430 @@
+/**
+ * 📦 MODULE 1 MAIN: PLANNING ENGINE (Orchestrator)
+ * * RESPONSIBILITIES:
+ * 1. UI: Creates the "SCM Tool" Menu.
+ * 2. DISPATCHER: Identifies the Active Sheet and routes to the correct BQ Table.
+ * 3. WORKER: Reads Zone A (Clean), Pushes to BQ, Clears Zone B (Raw).
+ * * DEPENDENCIES:
+ * - ISC_SCM_Core_Lib (BigQueryClient, Config)
+ */
+
+// =========================================================
+// 1. CONFIGURATION & PERMISSIONS
+// =========================================================
+
+// 🔒 Security: List of emails allowed to run Admin tools
+const ADMIN_USERS = [
+  'admin@isc-stationery.com', // Replace with actual emails
+  Session.getActiveUser().getEmail() // Auto-include current dev
+];
+
+/**
+ * 🗺️ LOGIC MAP
+ * Defines which SQL Procedure triggers after a successful upload.
+ * Key: Sheet Name -> Value: Stored Procedure Name (in BigQuery)
+ */
+const POST_UPLOAD_TRIGGERS = {
+  // When Line Items are uploaded, run the Split Batch Gate
+  'BOM_Order_List_Draft': 'SP_SPLIT_BATCH_GATE',
+  
+  // FIX: Headers must ALSO trigger the Gate now!
+  'Production_Order_Draft': 'SP_SPLIT_BATCH_GATE',
+  
+  // [CHANGED] Now triggers the Merge Logic immediately after upload
+  'BOM_Data_Staging': 'SP_M1_MASTER_MERGE' 
+};
+
+// =========================================================
+// 2. UI & MENUS (The Legacy Structure)
+// =========================================================
+
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  const userEmail = Session.getActiveUser().getEmail();
+
+  // --- A. SCM Tool Menu (Standard Operations) ---
+  const errorMenu = ui.createMenu('⚠️ Error Tools')
+    .addItem('💡 Highlight Last Errors', 'highlightErrorRowsFromStorage') // Placeholder for future feature
+    .addItem('📄 Generate Error Report', 'createErrorReportFromStorage') // Placeholder
+    .addSeparator()
+    .addItem('🎨 Clear Highlighting', 'clearHighlighting'); // Placeholder
+
+// [inside onOpen function]
+  ui.createMenu('📝 ISC Menu')
+    .addItem('🚀 Push Data to BigQuery', 'runActiveSheetPush')
+    .addItem('🧹 Clear Raw Data', 'runClearSheet')
+    .addSeparator()
+    .addItem('📥 Fetch Pending Skeletons', 'menu_FetchSkeletons') // <--- NEW
+    .addSeparator()
+    .addSubMenu(errorMenu)
+    .addToUi();
+  
+  // --- B. Sync Menu (Global Actions) ---
+  ui.createMenu('🔄 Sync Tools')
+    .addItem('🔧 Re-Build Current Sheet', 'menu_RebuildCurrentSheet')
+    .addItem('🏗️ Re-Build ALL Sheets (Admin)', 'menu_RebuildAllSheets')
+    .addToUi();
+
+  // --- C. Admin Menu (Secured) ---
+  if (ADMIN_USERS.includes(userEmail)) {
+    ui.createMenu('⚙️ Admin')
+      .addItem('📡 Test Connection', 'admin_TestConnection')
+      .addToUi();
+  }
+}
+
+// =========================================================
+// 3. THE DISPATCHER (Controller)
+// =========================================================
+
+/**
+ * 🚀 MAIN ENTRY POINT
+ * Identifies the Active Sheet and attempts to push Zone A to BigQuery.
+ */
+function runActiveSheetPush() {
+  const ui = SpreadsheetApp.getUi();
+  const sheet = SpreadsheetApp.getActiveSheet();
+  const sheetName = sheet.getName();
+  
+  // 1. Validation: Is this a mapped system sheet?
+  const coreConfig = ISC_SCM_Core_Lib.getCoreConfig();
+  if (!coreConfig.tables[sheetName]) {
+    ui.alert('⚠️ Unknown Sheet', 
+      `The sheet "${sheetName}" is not mapped in the System Configuration.\n` +
+      `Please switch to a valid Input Sheet (e.g., Production_Order_Draft).`, 
+      ui.ButtonSet.OK);
+    return;
+  }
+
+  // 2. Confirmation
+  const response = ui.alert(
+    `🚀 Confirm Upload: ${sheetName}`,
+    'Are you sure you want to push this data to BigQuery?\n\n' +
+    '• Zone A (Clean Data) will be uploaded.\n' +
+    '• Zone B (Raw Input) will be CLEARED upon success.\n' +
+    '• System Logic (Splitting/Validation) will run immediately.',
+    ui.ButtonSet.YES_NO
+  );
+
+  if (response !== ui.Button.YES) return;
+
+  // 3. Execution (The "Delivery Guy" Work)
+  try {
+    const lock = LockService.getScriptLock();
+    if (!lock.tryLock(30000)) throw new Error("System is busy. Try again.");
+    
+    // --- CALL THE WORKER (Part 2) ---
+    const result = _processSheetUpload(sheet, sheetName, coreConfig);
+
+    // --- SMART ALERT LOGIC ---
+    if (result.failed > 0) {
+      // ⚠️ CASE A: PARTIAL FAILURE (Yellow Alert)
+      ui.alert('⚠️ Upload Complete (With Failures)', 
+        `Uploaded: ${result.uploaded} rows.\n` +
+        `❌ REJECTED: ${result.failed} rows failed validation.\n\n` +
+        `Action: Check the 'Validation Debugger' report or fetch skeletons to define missing items.`, 
+        ui.ButtonSet.OK);
+    } else {
+      // ✅ CASE B: CLEAN SUCCESS (Green Alert)
+      ui.alert('✅ Upload Successful', 
+        `Uploaded ${result.uploaded} rows from ${sheetName}.\n` +
+        `All lines passed validation.\n` +
+        `Zone B has been cleared.`, 
+        ui.ButtonSet.OK);
+    }
+
+  } catch (e) {
+    console.error(e);
+    ui.alert('❌ Upload Failed', e.message, ui.ButtonSet.OK);
+  } finally {
+    LockService.getScriptLock().releaseLock();
+  }
+}
+
+/**
+ * 🧹 Helper: Clear Raw Data Button
+ */
+function runClearSheet() {
+  const ui = SpreadsheetApp.getUi();
+  const sheet = SpreadsheetApp.getActiveSheet();
+  
+  if (ui.alert('Clear Input?', 'This will wipe all data in Zone B (Blue). Proceed?', ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+  
+  try {
+    _clearZoneB(sheet); // Defined in Part 2
+    sheet.getRange("A1").activate(); // Reset cursor
+  } catch (e) {
+    ui.alert('Error: ' + e.message);
+  }
+}
+
+// Helpers for Rebuild
+function menu_RebuildCurrentSheet() { M1_SheetBuilder.buildInputSheet(SpreadsheetApp.getActiveSheet().getName()); }
+function menu_RebuildAllSheets() { M1_SheetBuilder.buildAllTables(); }
+
+// =========================================================
+// 4. THE WORKER (Heavy Lifting)
+// =========================================================
+
+/**
+ * ⚙️ PROCESS UPLOAD
+ * Reads Zone A, converts to CSV, uploads to BQ, runs Triggers, clears Zone B.
+ */
+function _processSheetUpload(sheet, sheetName, coreConfig) {
+  // A. GEOMETRY: Find where Zone A ends and Zone B begins
+  const bounds = _findZoneBoundaries(sheet);
+  if (!bounds.rawStartCol) throw new Error("Critical: Column 'RAW_START' not found. Re-build sheet.");
+
+  // B. READ ZONE A (The Clean Data)
+  // Range: Row 2, Col 1  -->  LastRow, (RAW_START - 1)
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) throw new Error("Sheet is empty.");
+  
+  const zoneA_Width = bounds.rawStartCol - 1;
+  
+  // FIX 1: Fetch Headers to include in CSV (satisfies skipLeadingRows: 1)
+  const headers = sheet.getRange(1, 1, 1, zoneA_Width).getValues()[0];
+  
+  const dataRange = sheet.getRange(2, 1, lastRow - 1, zoneA_Width);
+  const rawValues = dataRange.getValues(); // Gets calculated values from formulas
+  
+  // C. TRANSFORM TO CSV
+  // We filter out completely empty rows to prevent uploading NULLs
+  const cleanRows = rawValues.filter(row => row.some(cell => cell !== ""));
+  if (cleanRows.length === 0) throw new Error("No valid data found in Zone A.");
+  
+  // FIX 1: Prepend headers to the data array
+  const csvString = _convertToCSV([headers, ...cleanRows]);
+
+  // D. LOAD TO BIGQUERY
+  Logger.log(`📤 Uploading ${cleanRows.length} rows to ${sheetName}...`);
+  ISC_SCM_Core_Lib.loadCsvData(sheetName, csvString, 'WRITE_APPEND');
+
+  // E. RUN POST-UPLOAD TRIGGER (The Brain)
+  const triggerProc = POST_UPLOAD_TRIGGERS[sheetName];
+  
+  if (triggerProc) {
+    Logger.log(`🧠 Triggering Logic: ${triggerProc}...`);
+    // 1. Capture User Email
+    const userEmail = Session.getActiveUser().getEmail();
+
+    // 2. Pass it to the Stored Procedure
+    // Note: We wrap the email in single quotes ('')
+    const sql = `CALL \`${coreConfig.connection.PROJECT_ID}.${coreConfig.connection.DATASET_ID}.${triggerProc}\`('${userEmail}')`;    ISC_SCM_Core_Lib.runWriteQuery(sql);
+  } else {
+    Logger.log(`ℹ️ No post-upload trigger defined for ${sheetName}. Upload only.`);
+  }
+
+  // --- NEW: CHECK FOR FAILURES ---
+  let failureCount = 0;
+  // Only check for failures if we just ran the Split Batch Gate on Lines
+  if (sheetName === 'BOM_Order_List_Draft') {
+    failureCount = _countRecentFailures(coreConfig);
+  }
+
+  // F. CLEANUP (Zone B)
+  _clearZoneB(sheet, bounds);
+
+  // ✅ FIX: Force UI Update
+  SpreadsheetApp.flush();
+  
+  // Return an object, not just a number
+  return { 
+    uploaded: cleanRows.length, 
+    failed: failureCount 
+  };
+}
+
+/**
+ * 🧹 CLEANUP HELPER
+ * Clears the "Paste Bin" (Zone B) to enforce Transient Form logic.
+ */
+function _clearZoneB(sheet, preCalcBounds = null) {
+  const bounds = preCalcBounds || _findZoneBoundaries(sheet);
+  
+  if (!bounds.rawStartCol || !bounds.rawEndCol) return; // Safety check
+  
+  const startCol = bounds.rawStartCol + 1;
+  const width = bounds.rawEndCol - startCol;
+  
+  if (width > 0) {
+    sheet.getRange(2, startCol, sheet.getMaxRows() - 1, width).clearContent();
+  }
+}
+
+// =========================================================
+// 5. UTILITIES & PARSERS
+// =========================================================
+
+/**
+ * 📐 GEOMETRY FINDER
+ * Scans Row 1 to find the black pillars (RAW_START / RAW_END).
+ */
+function _findZoneBoundaries(sheet) {
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const config = ISC_SCM_Core_Lib.getCoreConfig().layouts.DEFAULT;
+  
+  return {
+    rawStartCol: headers.indexOf(config.startDelimiterHeader) + 1, // 1-based index
+    rawEndCol: headers.indexOf(config.endDelimiterHeader) + 1
+  };
+}
+
+/**
+ * 📄 CSV CONVERTER
+ * transforms 2D array into BigQuery-compatible CSV string.
+ * Handles Dates and escaping quotes.
+ */
+function _convertToCSV(rows) {
+  return rows.map(row => row.map(cell => {
+    // FIX 2: Handle Empty Strings properly (Bare empty string = NULL in BQ)
+    // Prevents "String to Timestamp" conversion errors
+    if (cell === "" || cell === null || cell === undefined) {
+      return ''; 
+    }
+
+    // 1. Handle Dates (JS Date -> YYYY-MM-DD HH:mm:ss)
+    if (cell instanceof Date) {
+      return Utilities.formatDate(cell, Session.getScriptTimeZone(), "yyyy-MM-dd HH:mm:ss");
+    }
+    // 2. Handle Strings (Escape quotes)
+    if (typeof cell === 'string') {
+      // Escape double quotes by doubling them (" -> "")
+      return `"${cell.replace(/"/g, '""')}"`; 
+    }
+    
+    return cell;
+  }).join(",")).join("\n");
+}
+
+/**
+ * 🕵️ FAILURE DETECTOR
+ * Checks if the Logic Gate rejected any rows in the last minute.
+ */
+function _countRecentFailures(coreConfig) {
+  // Query the Staging Log for 'FAIL' status created just now
+  const sql = `
+    SELECT COUNT(*) as cnt 
+    FROM \`${coreConfig.connection.PROJECT_ID}.${coreConfig.connection.DATASET_ID}.BOM_Order_List_Staging\` 
+    WHERE VALIDATION_STATUS = 'FAIL' 
+      AND UPLOADED_AT > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 MINUTE)
+  `;
+  
+  // Execute Read
+  const rows = ISC_SCM_Core_Lib.runReadQueryMapped(sql);
+  return rows.length > 0 ? parseInt(rows[0].cnt) : 0;
+}
+
+// =========================================================
+// 👇 NEW FETCH LOGIC (Part 2)
+// =========================================================
+
+/**
+ * 📥 MENU ACTION: Fetch Skeletons
+ * Wrapper to ensure safety checks before running the worker.
+ */
+function menu_FetchSkeletons() {
+  const sheet = SpreadsheetApp.getActiveSheet();
+  const ui = SpreadsheetApp.getUi();
+
+  // 1. Safety Check: Wrong Sheet
+  if (sheet.getName() !== 'BOM_Data_Staging') {
+    ui.alert("⚠️ Wrong Sheet", 
+      "This feature only works on the 'BOM_Data_Staging' sheet.\n\nPlease switch tabs and try again.", 
+      ui.ButtonSet.OK);
+    return;
+  }
+
+  // 2. Confirmation (Since we are about to clear data)
+  const response = ui.alert(
+    '📥 Fetch Skeletons?',
+    'This will CLEAR the current Blue Zone (Zone B) and load pending items from the system.\n\nAre you sure?',
+    ui.ButtonSet.YES_NO
+  );
+  
+  if (response === ui.Button.YES) {
+    fetchPendingSkeletons();
+  }
+}
+
+/**
+ * ⚙️ WORKER: Fetch Pending Skeletons
+ * Reads 'View_Skeleton_Feed' and populates Zone B using "Golden Naming" matching.
+ */
+function fetchPendingSkeletons() {
+  const sheet = SpreadsheetApp.getActiveSheet();
+  const ui = SpreadsheetApp.getUi();
+  const lock = LockService.getScriptLock();
+
+  // 1. Lock & Load (Prevent collision with Pushes)
+  if (!lock.tryLock(10000)) {
+    ui.alert("⚠️ System Busy", "Another process is running. Please wait.", ui.ButtonSet.OK);
+    return;
+  }
+
+  try {
+    // 2. Geometry: Reuse existing helper to find Zone B
+    // NOTE: This uses the helper function already defined in M1_Main.gs
+    const bounds = _findZoneBoundaries(sheet);
+    if (!bounds.rawStartCol) throw new Error("Critical: 'RAW_START' column missing. Please Re-build Sheet.");
+    
+    // 3. Clear Zone B First (Clean Slate)
+    // NOTE: Reuses existing helper
+    _clearZoneB(sheet, bounds);
+
+    // 4. Fetch Data from BigQuery
+    const config = ISC_SCM_Core_Lib.getCoreConfig();
+    const sql = `SELECT * FROM \`${config.connection.PROJECT_ID}.${config.connection.DATASET_ID}.View_Skeleton_Feed\``;
+    
+    // Use the Library's mapper to get clean JSON objects
+    const bqData = ISC_SCM_Core_Lib.runReadQueryMapped(sql);
+
+    if (!bqData || bqData.length === 0) {
+      // Async UI Pattern: Flush -> Release -> Alert
+      SpreadsheetApp.flush();
+      lock.releaseLock();
+      ui.alert("✅ Good News", "No pending skeletons found. Your Master Data is clean!", ui.ButtonSet.OK);
+      return;
+    }
+
+    // 5. THE MATCHING LOGIC (The Smart Part) 🧠
+    // We map BQ columns to Sheet Headers dynamically.
+    
+    const startCol = bounds.rawStartCol + 1;
+    const endCol = bounds.rawEndCol - 1;
+    const numCols = endCol - startCol + 1;
+    
+    // Get Sheet Headers from Zone B (Row 1)
+    // We assume Row 1 contains the headers based on M1_SheetBuilder standard
+    const sheetHeaders = sheet.getRange(1, startCol, 1, numCols).getValues()[0];
+    
+    // Transform BQ Objects -> 2D Array aligned with Sheet Headers
+    const outputGrid = bqData.map(rowObj => {
+      return sheetHeaders.map(header => {
+        // Golden Naming Rule: Sheet Header must match BQ Column Name
+        // If BQ has the data (e.g. PIC), use it.
+        // If BQ doesn't have it (or it's null), return empty string.
+        return rowObj[header] || ""; 
+      });
+    });
+
+    // 6. Write to Sheet
+    // We start at Row 2 (immediately below headers)
+    if (outputGrid.length > 0) {
+      sheet.getRange(2, startCol, outputGrid.length, outputGrid[0].length).setValues(outputGrid);
+    }
+
+    // 7. Async UI Fix (Release -> Repaint -> Alert)
+    SpreadsheetApp.flush();
+    lock.releaseLock();
+    sheet.getRange(2, startCol).activate(); // Focus user on the data
+    ui.alert("✅ Fetch Complete", `Loaded ${outputGrid.length} skeletons.\n\n1. Review the auto-filled columns (PIC, Group).\n2. Fill in remaining details.\n3. Click 'Push Data' to merge.`, ui.ButtonSet.OK);
+
+  } catch (e) {
+    console.error(e);
+    ui.alert("❌ Fetch Failed", e.message, ui.ButtonSet.OK);
+  } finally {
+    // Always release the lock
+    lock.releaseLock();
+  }
+}

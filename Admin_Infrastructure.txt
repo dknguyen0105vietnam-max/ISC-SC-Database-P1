@@ -1,0 +1,146 @@
+/**
+ * 🏗️ ADMIN INFRASTRUCTURE (System Installer)
+ * * RESPONSIBILITIES:
+ * 1. Read the Schema Truth (Config_Schema).
+ * 2. Generate DDL (CREATE TABLE) statements dynamically.
+ * 3. Execute creation for ALL tables.
+ * * USAGE:
+ * Run `admin_InitializeDatabase()` once to set up the BigQuery environment.
+ */
+
+// Mapping JS/Config Types to BigQuery Types
+const TYPE_MAP = {
+  'STRING': 'STRING',
+  'INTEGER': 'INT64',
+  'FLOAT': 'FLOAT64',
+  'BOOLEAN': 'BOOL',
+  'DATE': 'DATE',
+  'TIMESTAMP': 'TIMESTAMP'
+};
+
+/**
+ * 🚀 MAIN INSTALLER
+ * Iterates through every table in Config_Schema and creates it in BigQuery.
+ */
+function admin_InitializeDatabase() {
+  const config = getCoreConfig();
+  const project = config.connection.PROJECT_ID;
+  const dataset = config.connection.DATASET_ID;
+  
+  Logger.log(`🏗️ Initializing Database: ${project}.${dataset}...`);
+
+  // Loop through all defined tables
+  Object.keys(config.schemas).forEach(tableName => {
+    const tableDef = config.schemas[tableName];
+    
+    // Some tables (like Inputs) use 'tempSchema', others use 'schema'
+    const fields = tableDef.schema || tableDef.tempSchema;
+
+    if (!fields) {
+      Logger.log(`⚠️ Skipping ${tableName} (No schema defined)`);
+      return;
+    }
+
+    // 1. Generate Column Definitions
+    const columnsSQL = fields.map(f => {
+      const bqType = TYPE_MAP[f.type] || 'STRING';
+      return `${f.name} ${bqType}`;
+    }).join(",\n  ");
+
+    // 2. Build the CREATE TABLE statement
+    let sql = `CREATE TABLE IF NOT EXISTS \`${project}.${dataset}.${tableName}\` (\n  ${columnsSQL}\n)`;
+
+    // 3. Execute
+    try {
+      Logger.log(`🔨 Creating ${tableName}...`);
+      // FIX: Call the global function directly (removed BigQueryClient prefix)
+      runWriteQuery(sql); 
+    } catch (e) {
+      Logger.log(`❌ Failed to create ${tableName}: ${e.message}`);
+    }
+  });
+
+  Logger.log("✅ Database Initialization Complete.");
+}
+
+/**
+ * 🧪 DATA SEEDER (Optional)
+ * Adds the strict minimum data required for M1 testing.
+ */
+function admin_SeedMasterData() {
+  const config = getCoreConfig();
+  // Check if item exists first to prevent duplicates
+  const sql = `
+    INSERT INTO \`${config.connection.PROJECT_ID}.${config.connection.DATASET_ID}.BOM_Data\` 
+    (BOM_UPDATE, BOM_DESCRIPTION, MAIN_GROUP, VALID_FROM_TS)
+    SELECT 'SCREW-01', 'Test Screw Item', 'Hardware', CURRENT_TIMESTAMP()
+    WHERE NOT EXISTS (SELECT 1 FROM \`${config.connection.PROJECT_ID}.${config.connection.DATASET_ID}.BOM_Data\` WHERE BOM_UPDATE = 'SCREW-01')
+  `;
+  // FIX: Call the global function directly
+  runWriteQuery(sql);
+  Logger.log("🌱 Master Data Seeded.");
+}
+
+/**
+ * ☢️ HARD RESET (The Nuclear Option)
+ * * PURPOSE:
+ * 1. DROPS every table defined in Config_Schema.
+ * 2. Re-creates them from scratch using the current definition.
+ * * * WARNING:
+ * THIS WILL DELETE ALL DATA. USE ONLY DURING DEVELOPMENT.
+ */
+function admin_HardResetDatabase() {
+  const config = getCoreConfig();
+  const project = config.connection.PROJECT_ID;
+  const dataset = config.connection.DATASET_ID;
+  
+  Logger.log("🚨 STARTING HARD RESET. HOLD ON...");
+
+  // --- STEP 1: DESTROY (Drop All Tables) ---
+  const tables = Object.keys(config.schemas);
+  
+  tables.forEach(tableName => {
+    try {
+      const dropSql = `DROP TABLE IF EXISTS \`${project}.${dataset}.${tableName}\``;
+      Logger.log(`🔥 Dropping ${tableName}...`);
+      runWriteQuery(dropSql);
+    } catch (e) {
+      Logger.log(`⚠️ Could not drop ${tableName}: ${e.message}`);
+    }
+  });
+
+  // --- STEP 2: REBUILD (Call the Standard Installer) ---
+  Logger.log("🏗️ Rebuilding Database from clean schema...");
+  admin_InitializeDatabase();
+  
+  Logger.log("✅ HARD RESET COMPLETE. Your database is now a perfect mirror of Config_Schema.");
+}
+
+/**
+ * 🧠 DEPLOY SQL ASSETS (The Brain Installer)
+ * * RESPONSIBILITIES:
+ * 1. Reads every Stored Procedure & View defined in SQL_Vault.
+ * 2. Executes the "CREATE OR REPLACE" SQL in BigQuery.
+ * * USAGE:
+ * Run this whenever you update SQL_Vault.gs.
+ */
+function admin_DeploySQLAssets() {
+  const vault = getSQLVault();
+  const keys = Object.keys(vault);
+  
+  Logger.log(`🧠 Deploying ${keys.length} SQL Assets...`);
+  
+  keys.forEach(key => {
+    const sql = vault[key];
+    try {
+      Logger.log(`⚙️ Installing: ${key}...`);
+      runWriteQuery(sql); 
+    } catch (e) {
+      // FIX: Logger.error is not a function. Use console.error or Logger.log
+      console.error(`❌ Failed to install ${key}: ${e.message}`);
+      Logger.log(`❌ Failed to install ${key}: ${e.message}`);
+    }
+  });
+  
+  Logger.log("✅ SQL Deployment Complete.");
+}

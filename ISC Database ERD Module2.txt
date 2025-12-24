@@ -1,0 +1,186 @@
+erDiagram
+    direction LR
+    %% =========================================================
+    %% STYLING (Strict Match to Flowchart v30.0)
+    %% =========================================================
+    classDef master fill:#ecf9ff,stroke:#51abff,stroke-width:3px
+    classDef staging fill:#f8fff1,stroke:#7dd253,stroke-width:2px
+    classDef transaction_document fill:#faf3ff,stroke:#9562dc,stroke-width:3px
+    classDef transaction_document_draft fill:#ffffff,stroke:#e11d48,stroke-width:2px,stroke-dasharray:5
+    classDef transaction_event fill:#fffcec,stroke:#fbc14e,stroke-width:3px
+    classDef transaction_log fill:#f1f5f9,stroke:#475569,stroke-width:2px
+    classDef virtual_view fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,stroke-dasharray:5
+
+    %% =========================================================
+    %% 🏛️ LAYER 1: MASTER & PHYSICAL DATA (Blue)
+    %% =========================================================
+
+    Stock_Data {
+        string STOCK_ID PK "UUID"
+        string BOM_UPDATE FK "The Active Item"
+        STRING BOM_VIETNAMESE_DESCRIPTION FK
+        
+        %% THE TRUTH (Aggregated Global Pool)
+        float INVENTORY_QTY "Matches Stock_Count_Staging.TOTAL_COUNT_QTY"
+        date SNAPSHOT_DATE "The Monday Date"
+        
+        %% 
+        string FULFILLMENT_MODE "Derived Attribute: Calculated during Monday Reset by looking up BOM_Data.MAIN_GROUP.
+            Ensures stock honors the same privacy rules as the orders"
+        
+        %% AUDIT
+        string UPDATED_BY "Who authorized the count/reset"        
+        timestamp UPDATED_AT "Last Modified Timestamp"
+    }
+    %% =========================================================
+    %% 🔄 THE STATUS HUB (Grey)
+    %% =========================================================
+    PO_Line_Tracking {
+        string PO_LINE_ID PK
+        string PO_DOCUMENT_ID FK
+
+        %% MATCHING KEYS
+        string BOM_UPDATE FK
+        string FULFILLMENT_MODE "PUBLIC vs PRIVATE"
+        
+        %% QUANTITIES
+        float ORDER_QTY "Static from PO"
+        
+        %% DATES
+        date REQUESTED_DELIVERY_DATE "Passed from Material_DEMAND"
+        date CURRENT_ETA "Update by Supplier_Feedback_Log"
+        date AGREED_DELIVERY_DATE "Update by Supplier_Feedback_Log"
+        
+        %% STATE (The Janitor Logic)
+        string STATUS "ISSUED / CONFIRMED / ASSUMED_RECEIVED / CANCELLED"
+        boolean IS_ACTIVE "TRUE = Supply for M2. FALSE = Reset/Closed."
+        
+        timestamp INITIALIZED_AT "When PO was issued"
+        timestamp LAST_UPDATED_AT
+    }
+
+    %% =========================================================
+    %% ⚙️ VIRTUAL LAYER (Blue Dashed)
+    %% =========================================================
+    Unified_Supply_Stack_VIEW {
+        string UNIFIED_ID PK "The specific batch/line"
+        
+        %% MATCHING KEYS
+        string BOM_UPDATE FK
+        string SOURCE_TYPE "STOCK vs PO"
+        
+        %% THE ENGINE INPUTS
+        date SUPPLY_DATE "Stock=Snapshot, PO=COALESCE(CURRENT_ETA,
+         AGREED_DELIVERY_DATE, PO_Line.REQUESTED_DELIVERY_DATE)"
+        float QTY_AVAILABLE "Normalized Qty"
+    }
+
+    %% =========================================================
+    %% 🟡 LAYER 3: OPERATIONS / EVENT (Yellow)
+    %% =========================================================
+    Material_Demand_VIEW {
+        string DEMAND_ID PK "UUID (Generated on Fly)"
+        string PRODUCTION_ORDER_ID FK
+        string BOM_ORDER_LIST_FINAL_ID FK
+        string BOM_UPDATE FK
+        string FULFILLMENT_MODE "Inherited (1:1) from BOM_Order_List_Final"
+        
+        %% Denormalized Context
+        string VPO
+        string SKU_CODE
+        
+        %% Sorting Keys (Logic for M2)
+        date REQUESTED_DELIVERY_DATE "Primary Sort: WIP_START - 7 Days"
+        date RECEIVED_VPO_DATE "Secondary Sort: FIFO tie-breaker"
+        
+        %% Quantities
+        float MATERIAL_DEMANDED "FINISHED_GOODS_ORDER_QTY * BOM_CONSUMPTION * (1+BOM_TOLERANCE)"
+        timestamp CALCULATED_AT "Material_Demand Created time"
+    }
+
+    %% =========================================================
+    %% 🟣 LAYER 4: OUTPUT DOCUMENTS (Purple)
+    %% =========================================================
+    Pegging_Allocations {
+        string ALLOCATION_ID PK
+        string CALCULATION_BATCH_ID
+        
+        %% WHO GOT IT?
+        string DEMAND_ID FK
+        string BOM_UPDATE FK
+        
+        %% WHERE FROM?
+        string SUPPLY_SOURCE_ID FK "Links to Stock/PO"
+        string ALLOCATION_TYPE "HARD (Stock) vs SOFT (PO)"
+        
+        %% HOW MUCH?
+        float ALLOCATED_QTY
+        timestamp ALLOCATED_AT
+    }
+
+    %% [EXISTING CODE] ...
+    %% =========================================================
+    %% ⛔ DRAFTS (Red Dashed)
+    %% =========================================================
+    PR_Draft {
+        string DRAFT_PR_ID PK
+        string DEMAND_ID FK
+        string BOM_UPDATE FK
+        
+        %% 🟢 NEW: Traceability (Added Phase 1)
+        string VPO "Traceability to Production Order"
+
+        float SHORTAGE_QTY
+        string REQUEST_TYPE "Based on Fulfillment Mode"
+        
+        %% CONTEXT (Restored)
+        date REQUESTED_DELIVERY_DATE "Passed from Material_Demand"
+        timestamp CREATED_AT "PR created time"
+    }
+    %% [EXISTING CODE] ...
+
+    %% =========================================================
+    %% 🧠 LOGIC LAYER (The Brain)
+    %% =========================================================
+    Matching_Engine_VIEW {
+        %% Core Calculation (SQL_Vault)
+        string DEMAND_ID FK
+        string SUPPLY_SOURCE_ID FK
+        float ALLOCATED_QTY
+        
+        %% Required Context (Passed to Pegging)
+        string BOM_UPDATE FK
+        string ALLOCATION_TYPE "Derived: HARD(Stock)/SOFT(PO)"
+    }
+
+    %% =========================================================
+    %% RELATIONSHIPS
+    %% =========================================================
+    
+    %% 1. Inputs feed the Virtual Views
+    Stock_Data ||--o{ Unified_Supply_Stack_VIEW : "1. normalizes_to"
+    PO_Line_Tracking ||--o{ Unified_Supply_Stack_VIEW : "1. normalizes_to"
+
+    %% 2. Views feed the Logic Engine (The Blender)
+    Unified_Supply_Stack_VIEW ||..|| Matching_Engine_VIEW : "2. feeds_supply"
+    Material_Demand_VIEW ||..|| Matching_Engine_VIEW : "2. feeds_demand"
+    
+    %% 3. Logic Engine commits to Output (The Result)
+    Matching_Engine_VIEW ||--o{ Pegging_Allocations : "3. generates_pegging"
+
+    %% 4. TRACEABILITY (The Necessary Link)
+    %% Validates the DEMAND_ID FK in Pegging_Allocations
+    Material_Demand_VIEW ||--o{ Pegging_Allocations : "4. is_fulfilled_by"
+
+    %% 5. EXCEPTIONS & SHORTAGES
+    %% Private Mode bypasses engine; Shortages link back to origin
+    Material_Demand_VIEW ||--o{ PR_Draft : "5. triggers_draft_if_unfilled"
+
+    %% =========================================================
+    %% CLASS ASSIGNMENTS
+    %% =========================================================
+    class Stock_Data master
+    class PO_Line_Tracking transaction_log
+    class Matching_Engine_VIEW, Material_Demand_VIEW, Unified_Supply_Stack_VIEW virtual_view
+    class Pegging_Allocations transaction_document
+    class PR_Draft transaction_document_draft

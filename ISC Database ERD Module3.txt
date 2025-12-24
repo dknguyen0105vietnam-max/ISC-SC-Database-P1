@@ -1,0 +1,352 @@
+erDiagram
+    direction LR
+    %% =========================================================
+    %% STYLING (Strict Match to M1/M2)
+    %% =========================================================
+    classDef master fill:#ecf9ff,stroke:#51abff,stroke-width:2px
+    classDef staging fill:#f8fff1,stroke:#7dd253,stroke-width:2px
+    classDef document fill:#faf3ff,stroke:#9562dc,stroke-width:2px
+    classDef draft fill:#ffffff,stroke:#e11d48,stroke-width:2px,stroke-dasharray:5
+    classDef event fill:#fffcec,stroke:#fbc14e,stroke-width:2px
+    classDef log fill:#f1f5f9,stroke:#475569,stroke-width:2px
+    classDef junction fill:#fef3c7,stroke:#f59e0b,stroke-width:2px
+
+    %% =========================================================
+    %% ðŸ­ PIPELINE A: MASTER DATA MANAGEMENT (Top Lane)
+    %% =========================================================
+    
+    %% 1. Staging (The Dirty Data - FULL MIRROR of Master)
+    Supplier_Information_Staging {
+        string SUPPLIER_ID PK "Hash (SUPPLIER_NAME + TAX_ID)"
+        
+        %% Core Attributes (Mirrored from Master)
+        string SUPPLIER_NAME
+        string SUPPLIER_LOCATION_TYPE
+        string ADDRESS
+        string PRIMARY_CONTACT_NAME
+        string PRIMARY_CONTACT_TITLE
+        string MOBILE
+        string LANDPHONE
+        string TAX_ID
+        string BANK_NAME
+        string BANK_ACCOUNT_NUMBER
+        string CONTRACT_ID
+        string CONTRACT_DATE
+        string CONTRACT_EXPIRATION_DATE
+        string PAYMENT_TERMS
+        string SUPPLIER_STATUS
+        
+        %% Staging Specifics
+        string VALIDATION_STATUS "PASS/FAIL"
+        string UPDATED_BY
+        timestamp UPDATED_AT
+    }
+
+    Supplier_Capacity_Staging {
+        string SUPPLIER_ID PK
+        string SUPPLIER_NAME
+        string BOM_UPDATE PK
+        
+        %% Core Attributes (Mirrored from Master)
+        string LEAD_TIME
+        string UNIT_PRICE
+        string MOQ
+        
+        %% Staging Specifics
+        string VALIDATION_STATUS "PASS?FAIL"
+        string UPDATED_BY
+        timestamp UPDATED_AT
+    }
+
+    %% 2. Master (The Clean Data)
+    Supplier_Information {
+        string SUPPLIER_ID PK
+        string SUPPLIER_NAME
+        string SUPPLIER_LOCATION_TYPE "Import/Local"
+        string ADDRESS
+        string PRIMARY_CONTACT_NAME
+        string PRIMARY_CONTACT_TITLE
+        string MOBILE
+        string LANDPHONE
+        string TAX_ID
+        string BANK_NAME
+        string BANK_ACCOUNT_NUMBER
+        string CONTRACT_ID
+        date CONTRACT_DATE
+        date CONTRACT_EXPIRATION_DATE
+        string PAYMENT_TERMS
+        string SUPPLIER_STATUS "ACTIVE"
+        
+        %% Audit (Excluded from Staging)
+        string UPDATED_BY "Last System User"
+        timestamp UPDATED_AT "Last Modified Timestamp"
+    }
+
+    Supplier_Capacity {
+        string CAPACITY_ID PK
+        string SUPPLIER_ID FK
+        string SUPPLIER_NAME
+        string BOM_UPDATE FK
+        
+        %% Cleaned Logic
+        float LEAD_TIME
+        float UNIT_PRICE "Verified Price"
+        float MOQ "Minimum Order Qty"
+        
+        %% Audit (Excluded from Staging)
+        string UPDATED_BY "Last System User"
+        timestamp UPDATED_AT "Last Modified Timestamp"
+    }
+
+    %% =========================================================
+    %% ðŸ›' PIPELINE B: PROCUREMENT TRANSACTIONS (Bottom Lane)
+    %% =========================================================
+
+    %% 1. Input (From M2)
+    PR_Draft {
+        string DRAFT_PR_ID PK
+        string DEMAND_ID FK "Traceability to M1"
+        string BOM_UPDATE FK
+        
+        %% 🟢 NEW: Traceability (Added Phase 1)
+        string VPO "Traceability to Production Order"
+        
+        float SHORTAGE_QTY
+        string FULFILLMENT_MODE "Inherited from Material_Demand"
+        string REQUEST_TYPE "PRIVATE vs SHORTAGE"
+        string REQUESTED_DELIVERY_DATE "Passed from Material Demand"
+        timestamp CREATED_AT
+    }
+
+    %% 2. The Sourcing Event (User Action)
+    Assign_Sourcing {
+        STRING DRAFT_PR_ID PK "Link to PR_Draft"
+        STRING BOM_UPDATE "Material ID"
+        STRING SUPPLIER_ID "Validated Vendor ID"
+        STRING SUPPLIER_NAME "Denormalized for readability"
+        
+        %% 🟢 NEW: Context from Zone A
+        STRING VPO "The Fence (Audit Trace)"
+        STRING FULFILLMENT_MODE "Public/Private"
+
+        FLOAT FINAL_UNIT_PRICE "The agreed price"
+        INTEGER FINAL_LEAD_TIME "The agreed days"
+        FLOAT FINAL_ORDER_QTY "MOQ Adjusted Qty"
+        DATE PROJECTED_ARRIVAL_DATE "Calc: Assigned Date + Lead Time"
+        DATE REQUESTED_DELIVERY_DATE "The Deadline (Target)"
+        STRING DELIVERY_RISK_FLAG "LATE if Projected > Requested"
+        STRING VALIDATION_STATUS "PENDING/VALID/ERROR"
+        STRING VALIDATION_LOG "Error details"
+        STRING ASSIGNED_BY "User Email"
+        TIMESTAMP ASSIGNED_AT "UTC Time of action"
+    }
+
+    %% 3. Staging & Approval
+    PR_Staging {
+        string PR_STAGING_ID PK "Holds DRAFT_PR_ID"   
+        %% THE PAYLOAD (Mirrors PR_Final 1:1)
+        string BOM_UPDATE FK "The Item"
+        
+        string SUPPLIER_ID FK "The Selected Vendor"
+        string SUPPLIER_NAME "Denormalized for validation"
+        
+        float QTY_TO_APPROVE "From Assign_Sourcing.MOQ_ADJUSTED_QTY"
+        string FULFILLMENT_MODE "Inherited"
+        float FINAL_UNIT_PRICE "From Override or Master"
+        
+        date REQUESTED_DELIVERY_DATE "Passed from Material_DEMAND"
+
+        %% 🟢 RENAMED: LINKED_VPO_ID -> VPO
+        string VPO 
+        
+        %% VALIDATION & TECH FLAGS
+        string VALIDATION_STATUS "PASS / FAIL / PENDING_APPROVAL"
+        string VALIDATION_LOG "e.g. Price variance > 10%"
+        string PIC
+        string UPDATED_BY "user email"
+        timestamp UPDATED_AT "Timestamp when Sourcing completed"
+    }
+
+    PR_Final {
+        string PR_FINAL_ID PK "Holds DRAFT_PR_ID"
+        string SUPPLIER_ID FK
+        string SUPPLIER_NAME
+        string BOM_UPDATE FK
+        
+        float QTY_APPROVED
+        string FULFILLMENT_MODE "PUBLIC vs PRIVATE"
+        float FINAL_UNIT_PRICE
+
+        date REQUESTED_DELIVERY_DATE "Passed from Material_DEMAND"
+        
+        string VPO 
+        string CONSOLIDATION_STATUS "PENDING / CONSOLIDATED"
+        string PIC
+        string UPDATED_BY "user email"
+        timestamp UPDATED_AT "Timestamp when Sourcing completed"
+    }
+
+    %% =========================================================
+    %% âš™ï¸ THE CONSOLIDATION EVENT (NEW - Critical Addition)
+    %% =========================================================
+    PO_Consolidation_Event {
+        string CONSOLIDATION_BATCH_ID PK
+        string BUYER_PIC
+        string CONSOLIDATION_RULE "SAME_SUPPLIER / SAME_DELIVERY_WINDOW / MANUAL"
+        timestamp CONSOLIDATED_AT
+        int TOTAL_PR_COUNT "How many PRs consolidated"
+        int TOTAL_PO_COUNT "How many POs created"
+    }
+
+    %% =========================================================
+    %% ðŸ" THE JUNCTION TABLE (NEW - M:N Resolution)
+    %% =========================================================
+    PR_PO_Consolidation {
+        string CONSOLIDATION_LINK_ID PK
+        string CONSOLIDATION_BATCH_ID FK "Links to Event"
+        string PR_FINAL_ID FK "Source PR"
+        string PO_DOCUMENT_ID FK "Destination PO"
+        string CONSOLIDATION_REASON "AUTO_GROUPED / MANUALLY_COMBINED / SPLIT_ORDER"
+        float QTY_ALLOCATED_TO_PO "If PR split across multiple POs"
+        timestamp LINKED_AT
+    }
+
+    %% =========================================================
+    %% ðŸ"„ OUTPUT DOCUMENTS (REVISED - Top-Down Structure)
+    %% =========================================================
+    PO_Header {
+        string PO_DOCUMENT_ID PK
+        string CONSOLIDATION_BATCH_ID FK "Links to Event"
+        string SUPPLIER_ID FK
+        string SUPPLIER_NAME
+        string PO_NUMBER_REF "e.g. PO-2025-001"
+        
+        %% AGGREGATED METADATA
+        date ORDER_DATE "The Legal Date of PO"
+        float TOTAL_AMOUNT "Sum of all line totals"
+        int LINE_COUNT "How many items"
+        date PO_DUE_DATE "Logic: MIN(PO_Lines.REQUESTED_DELIVERY_DATE)"
+        
+        %% WORKFLOW
+        string PO_STATUS "DRAFT / ISSUED / CONFIRMED"
+        string FILELINK "PDF Upload of Final PO"
+        
+        %% AUDIT
+        string CREATED_BY
+        timestamp CREATED_AT
+        timestamp ISSUED_AT "When status → ISSUED"
+    }
+
+    PO_Line {
+        string PO_LINE_ID PK
+        string PO_DOCUMENT_ID FK "Parent Document"
+        string BOM_UPDATE FK
+        string FULFILLMENT_MODE "Inherited from PR_Final (PUBLIC/PRIVATE)"
+        
+        %% TRACEABILITY (Fast Lookup)
+        string PR_FINAL_ID FK "Direct link to origin PR"
+        
+        %% LINE DETAILS
+        float ORDER_QTY
+        float UNIT_PRICE
+        float LINE_TOTAL "ORDER_QTY * UNIT_PRICE"
+        
+        date REQUESTED_DELIVERY_DATE "Passed from Material_DEMAND"
+
+        %% AUDIT FENCE (Inherited from PR)
+        string VPO "Visible for Audit"
+        
+        %% METADATA
+        int LINE_NUMBER "Sequence in PO"
+        timestamp CREATED_AT
+    }
+
+    PO_Line_Tracking {
+        string PO_LINE_ID PK
+        string PO_DOCUMENT_ID FK
+
+        %% MATCHING KEYS
+        string BOM_UPDATE FK
+        string FULFILLMENT_MODE "PUBLIC vs PRIVATE"
+        
+        %% QUANTITIES
+        float ORDER_QTY "Static from PO"
+        
+        %% DATES
+        date REQUESTED_DELIVERY_DATE "Passed from Material_DEMAND"
+        date CURRENT_ETA "Update by Supplier_Feedback_Log"
+        date AGREED_DELIVERY_DATE "Update by Supplier_Feedback_Log"
+        
+        %% STATE (The Janitor Logic)
+        string STATUS "ISSUED / CONFIRMED / ASSUMED_RECEIVED / CANCELLED"
+        string CLOSURE_REASON "AUTO_JANITOR_OVERDUE / MANUAL_CLOSE / SYSTEM_CANCEL"
+        boolean IS_ACTIVE "TRUE = Supply for M2. FALSE = Reset/Closed."
+        
+        timestamp INITIALIZED_AT "When PO was issued"
+        timestamp LAST_UPDATED_AT
+    }
+
+    %% =========================================================
+    %% RELATIONSHIPS - REVISED (Top-Down Flow)
+    %% =========================================================
+
+    %% Pipeline A: Master Data Cleaning
+    Supplier_Information_Staging }|..|| Supplier_Information : "updates master (1:1)"
+    Supplier_Capacity_Staging }|..|| Supplier_Capacity : "updates master (1:1)"
+    Supplier_Information ||--|{ Supplier_Capacity : "defines capacity (1:N)"
+
+    %% Pipeline B: Transaction Flow (CORRECTED)
+    PR_Draft ||--|| Assign_Sourcing : "triggers action (1:1)"
+    
+    %% Master Data Lookup (Crucial)
+    Supplier_Capacity ||..o{ Assign_Sourcing : "provides price, MOQ, leadtime (1:N)"
+    
+    %% Sourcing to Final
+    Assign_Sourcing ||--|| PR_Staging : "validates (1:1)"
+    PR_Staging ||--|| PR_Final : "promotes to (1:1)"
+
+    %% =========================================================
+    %% THE CORRECTED CONSOLIDATION FLOW (TOP-DOWN)
+    %% =========================================================
+    
+    %% Step 1: Event Reads PRs
+    PR_Final }o--o{ PO_Consolidation_Event : "input to (N:1)"
+    
+    %% Step 2: Event Creates Headers
+    PO_Consolidation_Event ||--|{ PO_Header : "creates (1:N)"
+    
+    %% Step 3: Headers Contain Lines
+    PO_Header ||--|{ PO_Line : "contains items (1:N)"
+    
+    %% Step 4: Junction Table (M:N Resolution)
+    PR_Final ||--|{ PR_PO_Consolidation : "tracked in (1:N)"
+    PO_Header ||--|{ PR_PO_Consolidation : "sources from (1:N)"
+    PO_Consolidation_Event ||--|{ PR_PO_Consolidation : "manages (1:N)"
+    
+    %% Step 5: Direct Traceability (Fast Path)
+    PR_Final ||--o{ PO_Line : "traces to via PR_FINAL_ID FK (1:N)"
+
+    %% =========================================================
+    %% FEEDBACK TO M2
+    %% =========================================================
+    PO_Line ||--|| PO_Line_Tracking : "initializes tracking row (1:1)"
+
+    %% =========================================================
+    %% âš¡ SELF-HEALING TRIGGERS (Feedback Loops)
+    %% =========================================================
+    %% Scenario 1: New Capacity (Price/LeadTime missing)
+    Assign_Sourcing }|..|| Supplier_Capacity_Staging : "heals - pushes APPLIED data (N:1)"
+    
+    %% Scenario 2: New Vendor (Supplier ID missing)
+    Assign_Sourcing }|..|| Supplier_Information_Staging : "heals - pushes new Vendor (N:1)"
+
+    %% =========================================================
+    %% CLASS ASSIGNMENTS
+    %% =========================================================
+    class Supplier_Information_Staging,Supplier_Capacity_Staging,PR_Staging staging
+    class Supplier_Information,Supplier_Capacity master
+    class PR_Draft draft
+    class Assign_Sourcing,PO_Consolidation_Event event
+    class PR_Final,PO_Header,PO_Line document
+    class PO_Line_Tracking log
+    class PR_PO_Consolidation junction

@@ -1,0 +1,28 @@
+{
+  "timeZone": "Asia/Ho_Chi_Minh",
+  "dependencies": {
+    "enabledAdvancedServices": [
+      {
+        "userSymbol": "BigQuery",
+        "version": "v2",
+        "serviceId": "bigquery"
+      }
+    ],
+    "libraries": [
+      {
+        "userSymbol": "ISC_SCM_Core_Lib",
+        "version": "0",
+        "libraryId": "1d76OHEfMVbrgCf3QC_PrqlMGVjVwUuyBe8SbT27JdcKrMUyGHmdWzze3",
+        "developmentMode": true
+      }
+    ]
+  },
+  "exceptionLogging": "STACKDRIVER",
+  "runtimeVersion": "V8",
+  "oauthScopes": [
+    "https://www.googleapis.com/auth/script.external_request",
+    "https://www.googleapis.com/auth/spreadsheets.currentonly",
+    "https://www.googleapis.com/auth/bigquery",
+    "https://www.googleapis.com/auth/userinfo.email"
+  ]
+}

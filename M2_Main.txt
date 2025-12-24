@@ -1,0 +1,174 @@
+/**
+ * ⚖️ MODULE 2 MAIN: BALANCING ENGINE (Orchestrator)
+ * * RESPONSIBILITIES:
+ * 1. AUTOMATION: Runs the 'Nightly Freeze' (Regenerative MRP) at 04:00 AM.
+ * 2. MANUAL OVERRIDE: Allows forced re-calculation for emergencies.
+ * 3. LOGGING: Writes execution state to 'System_Execution_Log'.
+ * * DEPENDENCIES:
+ * - ISC_SCM_Core_Lib
+ */
+
+const M2_CONFIG = {
+  MODULE_ID: 'ISC_M2_BALANCING',
+  TRIGGER_FUNC: 'runNightlyAllocation'
+};
+
+// =========================================================
+// 1. UI & MENUS (The Manual Override)
+// =========================================================
+
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  const userEmail = Session.getActiveUser().getEmail();
+
+  // Standard User Menu
+  const menu = ui.createMenu('⚖️ ISC Module 2');
+  
+  menu.addItem('⚡ Force Run Allocation (Emergency)', 'menu_ForceRunAllocation')
+      .addSeparator();
+
+  // Admin Tools (Trigger Setup)
+  menu.addSubMenu(ui.createMenu('🔧 Admin Tools')
+      .addItem('⏰ Install Nightly Trigger', 'admin_InstallTrigger')
+      .addItem('🚫 Remove All Triggers', 'admin_RemoveTriggers')
+  );
+
+  menu.addToUi();
+}
+
+/**
+ * ⚡ MANUAL OVERRIDE (Menu Action)
+ * Wraps the engine execution with UI alerts and confirmation.
+ */
+function menu_ForceRunAllocation() {
+  const ui = SpreadsheetApp.getUi();
+  
+  // 1. Warning: This is a destructive action
+  const response = ui.alert(
+    '⚡ FORCE ALLOCATION RUN?',
+    'WARNING: This will WIPEOUT the current Shortage List (PR_Draft) and re-calculate based on live data.\n\n' +
+    '• Any "Draft" work not yet booked will be reset.\n' +
+    '• This process takes about 30-60 seconds.\n\n' +
+    'Are you sure you want to proceed?',
+    ui.ButtonSet.YES_NO
+  );
+
+  if (response !== ui.Button.YES) return;
+
+  // 2. Execute with UI Feedback
+  try {
+    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    spreadsheet.toast('🚀 Starting Matching Engine...', 'ISC System');
+    
+    // Call the Worker
+    runNightlyAllocation();
+
+    spreadsheet.toast('✅ Calculation Complete.', 'ISC System');
+    ui.alert('✅ Success', 'The Matching Engine has successfully refreshed the Shortage List.', ui.ButtonSet.OK);
+  } catch (e) {
+    ui.alert('❌ Execution Failed', e.message, ui.ButtonSet.OK);
+  }
+}
+
+// =========================================================
+// 2. THE WORKER (The Engine)
+// =========================================================
+
+/**
+ * 🌙 NIGHTLY TRIGGER TARGET
+ * This function is called automatically at 04:00 AM.
+ * It contains NO UI elements (alert/toast) to prevent crashing the headless run.
+ */
+function runNightlyAllocation() {
+  const batchId = Utilities.getUuid();
+  const start = new Date();
+  
+  // 1. Log Start
+  console.log(`[${batchId}] Starting Nightly Allocation Run...`);
+  ISC_SCM_Core_Lib.logStep(batchId, M2_CONFIG.MODULE_ID, 1, 'START_RUN', 'RUNNING');
+
+  try {
+    // 2. Get Config
+    const config = ISC_SCM_Core_Lib.getCoreConfig();
+    const project = config.connection.PROJECT_ID;
+    const dataset = config.connection.DATASET_ID;
+
+    // 3. EXECUTE THE FREEZE (SP_RUN_MATCHING_ENGINE)
+    // Ref: SQL_Vault.gs [cite: 552]
+    const sql = `CALL \`${project}.${dataset}.SP_RUN_MATCHING_ENGINE\`()`;
+    
+    ISC_SCM_Core_Lib.runWriteQuery(sql);
+
+    // 4. Log Success
+    const duration = (new Date() - start) / 1000;
+    console.log(`[${batchId}] Success. Duration: ${duration}s`);
+    
+    ISC_SCM_Core_Lib.logStep(
+      batchId, 
+      M2_CONFIG.MODULE_ID, 
+      2, 
+      'SP_RUN_MATCHING_ENGINE', 
+      'SUCCESS', 
+      duration
+    );
+
+  } catch (e) {
+    // 5. Log Failure (Critical for debugging nightly runs)
+    console.error(`[${batchId}] FAILED: ${e.message}`);
+    
+    ISC_SCM_Core_Lib.logStep(
+      batchId, 
+      M2_CONFIG.MODULE_ID, 
+      2, 
+      'SP_RUN_MATCHING_ENGINE', 
+      'FAILED', 
+      0, 
+      e.message
+    );
+    
+    // Re-throw so Google sends an email alert to the script owner
+    throw e;
+  }
+}
+
+// =========================================================
+// 3. ADMIN TOOLS (Trigger Management)
+// =========================================================
+
+/**
+ * ⏰ SETUP: Install the 04:00 AM Trigger
+ * Run this ONCE when deploying the system.
+ */
+function admin_InstallTrigger() {
+  const ui = SpreadsheetApp.getUi();
+  
+  // 1. Clean up old triggers first to avoid duplicates
+  admin_RemoveTriggers(false); // false = suppress UI alert
+
+  // 2. Create New Trigger
+  // Schedule: Every Day at 04:00 AM (Vietnam Time)
+  ScriptApp.newTrigger(M2_CONFIG.TRIGGER_FUNC)
+    .timeBased()
+    .everyDays(1)
+    .atHour(4) 
+    .inTimezone("Asia/Ho_Chi_Minh")
+    .create();
+
+  ui.alert('✅ Trigger Installed', 'The Matching Engine will now run automatically at 04:00 AM VN Time.', ui.ButtonSet.OK);
+}
+
+/**
+ * 🚫 TEARDOWN: Remove Triggers
+ */
+function admin_RemoveTriggers(showAlert = true) {
+  const triggers = ScriptApp.getProjectTriggers();
+  for (const trigger of triggers) {
+    if (trigger.getHandlerFunction() === M2_CONFIG.TRIGGER_FUNC) {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  }
+  
+  if (showAlert) {
+    SpreadsheetApp.getUi().alert('🚫 Triggers Removed', 'Automation is now disabled.', ui.ButtonSet.OK);
+  }
+}

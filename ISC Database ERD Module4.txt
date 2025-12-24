@@ -1,0 +1,189 @@
+erDiagram
+    direction LR
+    %% =========================================================
+    %% STYLING (Strict Match to M1/M2/M3)
+    %% =========================================================
+    classDef staging fill:#f8fff1,stroke:#7dd253,stroke-width:2px
+    classDef master fill:#ecf9ff,stroke:#51abff,stroke-width:2px
+    classDef log fill:#f1f5f9,stroke:#475569,stroke-width:2px
+    classDef event fill:#fffcec,stroke:#fbc14e,stroke-width:2px
+    classDef logic fill:#f3e8ff,stroke:#9333ea,stroke-width:2px
+    classDef input fill:#ffffff,stroke:#9562dc,stroke-width:2px,stroke-dasharray:3,font-size:14px
+    classDef external fill:#fff4f3,stroke:#ff797b,stroke-width:3px,stroke-dasharray:5,font-size:14px,padding:15px
+
+    %% =========================================================
+    %% 📦 COMPONENT 1: THE MONDAY INPUT PIPELINE (Stock Count -> ELT Pattern)
+    %% =========================================================
+    
+    %% 1. Raw Layer (The Physical Reality)
+    Stock_Count_Upload {
+        string UPLOAD_ID PK
+        string UPLOAD_BATCH_ID
+        
+        %% RAW INPUTS (No Validation)
+        string WAREHOUSE_ID "Audit Only: 152TL, etc."
+        string RAW_BOM_UPDATE "User Input (Typos allowed)"
+        STRING BOM_VIETNAMESE_DESCRIPTION
+        string INPUT_UNIT_CODE "Chiếc, Gross, Kg, Đôi, Túi, Cuộn, etc."
+        float RAW_QTY
+        string UPDATED_BY "UserEmail()"
+        timestamp UPLOADED_AT "System Timestamp of Upload"    
+    }
+
+    %% 2. Staging Layer (The System Queue)
+    %% Populated by Script: Sum(Qty) WHERE BOM IN BOM_Order_List_Final
+    Stock_Count_Staging {
+        string STAGING_ID PK
+        string UPLOAD_BATCH_ID FK "Traceability to source"
+        
+        %% CLEAN DATA (Global Pool)
+        string BOM_UPDATE FK "Validated Active Item"
+        STRING BOM_VIETNAMESE_DESCRIPTION FK
+        float TOTAL_COUNT_QTY "Aggregated Stock_Count_Upload.Raw_Qty by BOM_UPDATE"
+        
+        date SNAPSHOT_DATE "The Business Date (Monday)"    }
+    
+    %% 3. The Target Master (The Global Pool System of Record)
+    Stock_Data {
+        string STOCK_ID PK "UUID"
+        string BOM_UPDATE FK "The Active Item"
+        STRING BOM_VIETNAMESE_DESCRIPTION FK
+        
+        %% THE TRUTH (Aggregated Global Pool)
+        float INVENTORY_QTY "Matches Stock_Count_Staging.TOTAL_COUNT_QTY"
+        date SNAPSHOT_DATE "The Monday Date"
+        
+        string FULFILLMENT_MODE "Derived Attribute: Calculated during Monday Reset by looking up BOM_Data.MAIN_GROUP.
+            Ensures stock honors the same privacy rules as the orders"
+        
+        
+        %% "Snapshot Table (Truncated Weekly)"
+        string UPDATED_BY "Who authorized the count/reset-MONDAY PROTOCOL"
+        timestamp UPDATED_AT "Last Modified Timestamp"
+    }
+
+    %% =========================================================
+    %% 🧠 COMPONENT 2: THE INTELLIGENCE (Variance Log)
+    %% =========================================================
+    Inventory_Variance_Log {
+        string VARIANCE_ID PK
+        date SNAPSHOT_DATE "The Monday Date"
+        string BOM_UPDATE FK
+        
+        %% THE NEW TRUTH (Forensic Data)
+        float IMPLIED_RECEIPTS "Calc: (Curr - Last) + Consumption"
+        float PO_PROMISE_QTY "Sum of POs due last week"
+        
+        %% THE VERDICT
+        float VARIANCE_GAP "Implied - Promise"
+        string VARIANCE_CATEGORY "LATE_DELIVERY / ZOMBIE_STOCK / TRUE_LOSS"
+        
+        timestamp LOGGED_AT "When the calc script ran"
+    }
+
+    %% =========================================================
+    %% 🚚 COMPONENT 3: THE PROMISE (Supplier Feedback Portal)
+    %% =========================================================
+    
+    %% 1. The Interactive Portal (Google Sheet Mirror)
+    %% LOGIC: System overwrites LOCKED columns daily. User types in INPUT columns.
+    UI_Supplier_Portal {
+        string ROW_ID PK "GSheet Row ID"
+        string UPLOAD_BATCH_ID "Generated upon Sync"
+
+        %% SYSTEM CONTEXT (Read-Only Reference)
+        string PO_LINE_ID FK "Hidden Key"
+        string PO_NUMBER "Context: PO-2025-001"
+        string SUPPLIER_NAME "Context: For Filtering"
+        string BOM_UPDATE "Context: Item Code"
+        float ORDER_QTY "Context: How much?"
+        
+        date CURRENT_ETA "System Value: Logistics Date"
+        date AGREED_DELIVERY_DATE "System Value: Contract Date"
+        string STATUS "System Value: Current State"
+
+        %% USER INPUTS (The Updates)
+        %% Prefix 'NEW_' clearly denotes the change.
+        date NEW_CURRENT_ETA "User Update"
+        date NEW_AGREED_DELIVERY_DATE "User Update"
+        string FEEDBACK_STATUS "ACCEPTED / CANCELLED / DELAYED"
+        string NOTE "Free text reason"
+        
+        %% METADATA
+        string VALIDATION_STATUS "PASS/FAIL"
+        timestamp LAST_SYNCED_AT
+    }
+
+    %% 2. Log Layer (Clean History)
+    %% REPLACES: Supplier_Confirmation + Supplier_Confirmation_Line
+    Supplier_Feedback_Log {
+        string FEEDBACK_LOG_ID PK "UUID"
+        string UPLOAD_BATCH_ID "Traceability to UI_Supplier_Portal"
+        
+        %% TARGET (Link to System)
+        string SUPPLIER_ID FK
+        string SUPPLIER_NAME "Denormalize since it tell more contenxt than ID"
+        string PO_LINE_ID FK "Validated Link to PO_Line_Tracking"
+        
+        %% THE PAYLOAD (Clean Data)
+        float NEW_CONFIRMED_QTY
+        date NEW_AGREED_DELIVERY_DATE
+        date NEW_CURRENT_ETA
+        string FEEDBACK_STATUS "ACCEPTED / MODIFIED / CANCELLED"
+        
+        %% WHO (Standardized Naming)
+        string UPDATED_BY "User Email (Who clicked Sync)"
+        timestamp LOGGED_AT "Timestamp of Sync (UTC)"
+        string NOTE "User manual notes"  
+        string SOURCE_TYPE "MANUAL_PORTAL_SYNC / EDI / API / Email Parser"        
+    }
+
+    %% =========================================================
+    %% 🔄 THE TARGET (The Canonical Status Hub)
+    %% =========================================================
+    PO_Line_Tracking {
+        string PO_LINE_ID PK
+        string PO_DOCUMENT_ID FK
+
+        %% MATCHING KEYS
+        string BOM_UPDATE FK
+        string FULFILLMENT_MODE "PUBLIC vs PRIVATE"
+        
+        %% QUANTITIES
+        float ORDER_QTY "Static from PO"
+        
+        %% DATES
+        string REQUESTED_DELIVERY_DATE "Passed from Material_DEMAND"
+        date CURRENT_ETA "Update by Supplier_Feedback_Log"
+        date AGREED_DELIVERY_DATE "Update by Supplier_Feedback_Log"
+        
+        %% STATE (The Janitor Logic)
+        string STATUS "ISSUED / CONFIRMED / ASSUMED_RECEIVED / CANCELLED"
+        string CLOSURE_REASON "AUTO_JANITOR_OVERDUE / MANUAL_CLOSE / SYSTEM_CANCEL"
+        boolean IS_ACTIVE "TRUE = Supply for M2. FALSE = Reset/Closed."
+        
+        timestamp INITIALIZED_AT "When PO was issued"
+        timestamp LAST_UPDATED_AT
+    }
+
+    %% =========================================================
+    %% RELATIONSHIPS
+    %% =========================================================
+    
+    %% 1. The Supplier Feedback Flow (ELT Pattern)
+    UI_Supplier_Portal }|..|{ Supplier_Feedback_Log : "cleansed_by_script (N:N)"
+    Supplier_Feedback_Log }|..|| PO_Line_Tracking : "triggers_update_OR_cancel (N:1)"
+
+    %% 2. The Monday Protocol (Revised ELT Flow)
+    Stock_Count_Upload }|..|{ Stock_Count_Staging : "transformed_by_script (N:1)"
+    Stock_Count_Staging ||--|| Inventory_Variance_Log : "triggers_calculation_of (1:1)"    
+    Inventory_Variance_Log }|..|{ PO_Line_Tracking : "validates closure of (N:M)"
+    Stock_Count_Staging }|..|| Stock_Data : "overwrites_on_monday (Reset)"
+
+    %% =========================================================
+    %% CLASS ASSIGNMENTS
+    %% =========================================================
+    class Stock_Count_Staging staging
+    class PO_Line_Tracking,Inventory_Variance_Log,Supplier_Feedback_Log log
+    class Stock_Count_Upload,UI_Supplier_Portal input
+    class Stock_Data master

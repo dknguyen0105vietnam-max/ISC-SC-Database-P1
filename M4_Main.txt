@@ -1,0 +1,214 @@
+/**
+ * 📦 MODULE 4 MAIN: EXECUTION ENGINE (Orchestrator)
+ * * RESPONSIBILITIES:
+ * 1. UI: Creates the "ISC Module 4" Menu.
+ * 2. MONDAY PROTOCOL: Orchestrates the synchronous chain.
+ * 3. UPLOAD: Handles the "Trash Bin" ingestion (Dynamic Geometry).
+ */
+
+// =========================================================
+// 1. UI & MENUS
+// =========================================================
+
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu('🚚 ISC Module 4')
+    .addItem('📤 Upload Stock Count', 'runStockUpload')
+    .addSeparator()
+    .addItem('📅 Run Monday Protocol', 'runMondayProtocol')
+    .addSeparator()
+    .addSubMenu(ui.createMenu('🔧 Admin Tools')
+      .addItem('Re-Build Stock Sheet', 'menu_RebuildStockSheet')
+      .addItem('Clear Input Zone', 'menu_ClearInput')
+    )
+    .addToUi();
+}
+
+function menu_RebuildStockSheet() {
+  const ui = SpreadsheetApp.getUi();
+  if (ui.alert('Re-Build Sheet?', 'This will DELETE and Re-Create "Stock_Count_Upload". Proceed?', ui.ButtonSet.YES_NO) == ui.Button.YES) {
+    M4_SheetBuilder.buildStockCountSheet();
+    ui.alert('✅ Sheet Re-Built successfully.');
+  }
+}
+
+/**
+ * 🧹 Dynamic Cleaner
+ * Finds the zone between RAW_START and RAW_END and wipes it.
+ */
+function menu_ClearInput() {
+  const sheet = SpreadsheetApp.getActiveSheet();
+  if (sheet.getName() !== 'Stock_Count_Upload') {
+    SpreadsheetApp.getUi().alert('⚠️ Please run this on "Stock_Count_Upload".');
+    return;
+  }
+  _clearZoneB(sheet); // Call the helper
+}
+
+// =========================================================
+// 2. STOCK UPLOAD (The "Trash Bin" Loader)
+// =========================================================
+
+function runStockUpload() {
+  const ui = SpreadsheetApp.getUi();
+  const sheet = SpreadsheetApp.getActiveSheet();
+  
+  // 1. Validation
+  if (sheet.getName() !== 'Stock_Count_Upload') {
+    ui.alert('⚠️ Wrong Sheet', 'Please switch to "Stock_Count_Upload".', ui.ButtonSet.OK);
+    return;
+  }
+
+  // 2. Confirmation
+  if (ui.alert('Confirm Upload', 'Push raw counts to BigQuery?', ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    ui.alert('⚠️ System Busy', 'Try again in a few seconds.', ui.ButtonSet.OK);
+    return;
+  }
+
+  try {
+    // 3. READ ZONE A (DYNAMICALLY)
+    // Instead of hardcoding 8 columns, we read until we hit "RAW_START"
+    const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+    const rawStartIndex = headers.indexOf('RAW_START');
+    
+    if (rawStartIndex === -1) throw new Error("Critical: 'RAW_START' column not found. Re-build sheet.");
+    
+    // Zone A is everything from Col 1 to rawStartIndex
+    // e.g. If RAW_START is at Index 9 (Col 10), Zone A is Cols 1-9.
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) throw new Error("Sheet is empty.");
+    
+    const rangeA = sheet.getRange(2, 1, lastRow - 1, rawStartIndex);
+    const data = rangeA.getValues();
+    
+    // Filter empty rows (Check BOM_UPDATE at Index 3 and QTY at Index 6)
+    // Note: These indices are Schema-Specific, so they remain semi-hardcoded or we find them by name.
+    // Ideally we find them by name, but for speed, index 3/6 is safe enough for M4 standard.
+    const validRows = data.filter(r => r[3] !== "" && r[6] !== "");
+    
+    if (validRows.length === 0) throw new Error("No valid data found.");
+
+    // 4. GENERATE IDs & STAMP
+    const batchId = Utilities.getUuid();
+    const timestamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd HH:mm:ss");
+    const userEmail = Session.getActiveUser().getEmail();
+
+    const csvContent = validRows.map(row => {
+      // Inject UUIDs (Indices 0 & 1)
+      row[0] = Utilities.getUuid(); 
+      row[1] = batchId;             
+      
+      // Inject User Email (Index 7 - UPDATED_BY)
+      row[7] = userEmail; 
+      
+      // Inject Timestamp (Index 8 - SNAPSHOT_DATE)
+      if (!row[8]) row[8] = timestamp; 
+
+      // Format CSV
+      return row.map(cell => {
+         if (cell instanceof Date) return Utilities.formatDate(cell, Session.getScriptTimeZone(), "yyyy-MM-dd HH:mm:ss");
+         return `"${String(cell).replace(/"/g, '""')}"`;
+      }).join(",");
+    }).join("\n");
+
+    // 5. UPLOAD TO BIGQUERY
+    // Header string matches Config_Schema EXACTLY
+    const headerString = "UPLOAD_ID,UPLOAD_BATCH_ID,WAREHOUSE_ID,RAW_BOM_UPDATE,BOM_VIETNAMESE_DESCRIPTION,INPUT_UNIT_CODE,RAW_QTY,UPLOADED_BY,UPLOADED_AT";
+    const finalCsv = headerString + "\n" + csvContent;
+    
+    ISC_SCM_Core_Lib.loadCsvData('Stock_Count_Upload', finalCsv, 'WRITE_APPEND');
+
+    // 6. CLEANUP ZONE B (DYNAMICALLY)
+    _clearZoneB(sheet);
+    
+    SpreadsheetApp.flush(); 
+    ui.alert('✅ Upload Successful', `Uploaded ${validRows.length} rows to the Trash Bin.`, ui.ButtonSet.OK);
+
+  } catch (e) {
+    console.error(e);
+    ui.alert('❌ Upload Failed', e.message, ui.ButtonSet.OK);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// =========================================================
+// 🔒 PRIVATE HELPERS
+// =========================================================
+
+/**
+ * Robust Zone B Cleaner
+ * Finds columns between "RAW_START" and "RAW_END" and clears them.
+ */
+/**
+ * Robust Zone B Cleaner (Fixed Width)
+ * Finds columns between "RAW_START" and "RAW_END" and clears them.
+ */
+function _clearZoneB(sheet) {
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  
+  // 1. Find the Pillars
+  const rawStartIndex = headers.indexOf('RAW_START');
+  const rawEndIndex = headers.indexOf('RAW_END');
+  
+  // Safety Check: Pillars must exist and be in correct order
+  if (rawStartIndex === -1 || rawEndIndex === -1 || rawEndIndex <= rawStartIndex) return;
+
+  // 2. Calculate 1-based Column Indices
+  // Start Data = Index of RAW_START + 2 (skip the pillar itself to get next col)
+  // End Data   = Index of RAW_END (which IS the 1-based number of the column BEFORE the pillar)
+  // Wait, let's verify:
+  // If RAW_END is at Index 5 (6th item). Column 6 is the Pillar.
+  // We want to delete up to Column 5. 
+  // Index 5 IS the number 5. So rawEndIndex is the correct Last Data Column number.
+  
+  const startCol = rawStartIndex + 2; 
+  const endCol = rawEndIndex;         
+
+  // 3. Calculate Width
+  // Math: (End - Start) + 1
+  // Example: Clear Col 4 to Col 5. (5 - 4) + 1 = 2 columns.
+  const width = (endCol - startCol) + 1;
+
+  if (width > 0) {
+    const lastRow = sheet.getMaxRows();
+    if (lastRow > 1) {
+      sheet.getRange(2, startCol, lastRow - 1, width).clearContent();
+    }
+  }
+}
+
+// =========================================================
+// 3. THE MONDAY PROTOCOL (Synchronous Chain)
+// =========================================================
+
+function runMondayProtocol() {
+  const ui = SpreadsheetApp.getUi();
+  const config = ISC_SCM_Core_Lib.getCoreConfig();
+
+  if (ui.alert('🚨 RUN MONDAY PROTOCOL?', 'This will RESET Inventory Truth. Proceed?', ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+
+  try {
+    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    
+    spreadsheet.toast('Step 1/4: Aggregating Trash Bin...', 'ISC Engine');
+    ISC_SCM_Core_Lib.runWriteQuery(`CALL \`${config.connection.PROJECT_ID}.${config.connection.DATASET_ID}.SP_M4_FILTER\`()`);
+    
+    spreadsheet.toast('Step 2/4: Calculating Variance...', 'ISC Engine');
+    ISC_SCM_Core_Lib.runWriteQuery(`CALL \`${config.connection.PROJECT_ID}.${config.connection.DATASET_ID}.SP_M4_VARIANCE_CALC\`()`);
+    
+    spreadsheet.toast('Step 3/4: Closing Old POs...', 'ISC Engine');
+    ISC_SCM_Core_Lib.runWriteQuery(`CALL \`${config.connection.PROJECT_ID}.${config.connection.DATASET_ID}.SP_M4_JANITOR\`()`);
+    
+    spreadsheet.toast('Step 4/4: Resetting Stock Data...', 'ISC Engine');
+    ISC_SCM_Core_Lib.runWriteQuery(`CALL \`${config.connection.PROJECT_ID}.${config.connection.DATASET_ID}.SP_M4_RESET_STOCK\`()`);
+
+    ui.alert('✅ Monday Protocol Complete', 'Inventory has been synchronized.', ui.ButtonSet.OK);
+    
+  } catch (e) {
+    ui.alert('❌ Failed', e.message, ui.ButtonSet.OK);
+  }
+}

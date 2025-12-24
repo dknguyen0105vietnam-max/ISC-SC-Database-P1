@@ -1,0 +1,155 @@
+/**
+ * 🏗️ SHEET BUILDER ENGINE (M1 - Data Sanitization Model)
+ * Automates the creation of the 3-Zone Layout.
+ * * LOGIC:
+ * - Zone A & Zone B have IDENTICAL headers (from the same Schema).
+ * - Zone A is for Cleaning Formulas (Script reads this).
+ * - Zone B is for Raw Input (User types here).
+ */
+
+// --- CONFIGURATION (Internal Constants) ---
+const ZONE_A_COLOR = '#b6d7a8'; // 🟢 Green (Clean/System)
+const ZONE_B_COLOR = '#9fc5e8'; // 🔵 Blue (Raw/User)
+const ZONE_C_COLOR = '#ffe599'; // 🟡 Yellow (Helper/Lookup)
+const DIVIDER_COLOR = '#000000'; // ⚫ Black (Pillar)
+const ZONE_C_COUNT = 10;
+const PADDING_PIXELS = 30;
+
+/**
+ * 📦 PUBLIC NAMESPACE
+ * Accessible by M1_Main.gs
+ */
+const M1_SheetBuilder = {
+
+  /**
+   * Rebuilds ALL sheets defined in the Manifest.
+   */
+  buildAllTables: function() {
+    // FIX: Ensure we use the correct function name from M1_Config
+    const manifest = getLocalManifest(); 
+    if (!manifest.INPUT_SHEETS) {
+      Logger.log("❌ Error: INPUT_SHEETS missing in M1_Config.");
+      return;
+    }
+    
+    Logger.log(`🏗️ Starting Build for ${manifest.INPUT_SHEETS.length} sheets...`);
+    
+    manifest.INPUT_SHEETS.forEach(tableName => {
+      this.buildInputSheet(tableName);
+    });
+    Logger.log(`✅ Build Complete.`);
+  },
+
+  /**
+   * Rebuilds a SINGLE sheet by Name.
+   */
+  buildInputSheet: function(tableName) {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    // Dependency: ISC_SCM_Core_Lib must be loaded
+    const coreConfig = ISC_SCM_Core_Lib.getCoreConfig(); 
+    
+    Logger.log(`🔨 Building: ${tableName}...`);
+
+    // 1. FRESH START
+    const existingSheet = ss.getSheetByName(tableName);
+    if (existingSheet) ss.deleteSheet(existingSheet);
+    const sheet = ss.insertSheet(tableName);
+    sheet.setTabColor('#ffffff');
+
+    // 2. FETCH SCHEMA
+    const schemaObj = coreConfig.schemas[tableName];
+    if (!schemaObj) {
+      Logger.log(`❌ Schema missing for ${tableName}`);
+      return;
+    }
+
+    // Use tempSchema (Loose) if available, otherwise strict schema
+    const fields = schemaObj.tempSchema || schemaObj.schema;
+    const headers = fields.map(f => f.name);
+
+    let colIndex = 1;
+
+    // =========================================================
+    // 🟢 ZONE A: CLEAN DATA (The System Reader)
+    // =========================================================
+    const count = headers.length;
+    
+    // Draw Headers
+    sheet.getRange(1, colIndex, 1, count)
+         .setValues([headers])
+         .setFontWeight('bold')
+         .setBackground(ZONE_A_COLOR)
+         .setFontColor('black')
+         .setHorizontalAlignment('center');
+         
+    colIndex += count;
+
+    // =========================================================
+    // ⚫ DIVIDER 1: RAW_START
+    // =========================================================
+    sheet.getRange(1, colIndex, sheet.getMaxRows(), 1)
+         .setBackground(DIVIDER_COLOR).setValue("RAW_START")
+         .setFontColor('white').setFontWeight('bold').setHorizontalAlignment('center');
+    
+    sheet.setColumnWidth(colIndex, 30); 
+    colIndex++;
+
+    // =========================================================
+    // 🔵 ZONE B: RAW INPUT (The User Paste Area)
+    // =========================================================
+    sheet.getRange(1, colIndex, 1, count)
+         .setValues([headers])
+         .setFontWeight('bold')
+         .setBackground(ZONE_B_COLOR)
+         .setFontColor('black')
+         .setHorizontalAlignment('center');
+         
+    colIndex += count;
+
+    // =========================================================
+    // ⚫ DIVIDER 2: RAW_END
+    // =========================================================
+    sheet.getRange(1, colIndex, sheet.getMaxRows(), 1)
+         .setBackground(DIVIDER_COLOR).setValue("RAW_END")
+         .setFontColor('white').setFontWeight('bold').setHorizontalAlignment('center');
+    
+    sheet.setColumnWidth(colIndex, 30);
+    colIndex++;
+
+    // =========================================================
+    // 🟡 ZONE C: HELPER FORMULAS
+    // =========================================================
+    const headersC = Array.from({length: ZONE_C_COUNT}, (_, i) => `F_HELPER_${i+1}`);
+    
+    // Reset background first
+    sheet.getRange(1, colIndex, sheet.getMaxRows(), ZONE_C_COUNT).setBackground('white');
+
+    sheet.getRange(1, colIndex, 1, ZONE_C_COUNT)
+         .setValues([headersC])
+         .setBackground(ZONE_C_COLOR)
+         .setFontStyle('italic')
+         .setHorizontalAlignment('center');
+
+    // =========================================================
+    // ✂️ FINAL POLISH
+    // =========================================================
+    sheet.setFrozenRows(1);
+    sheet.getDataRange().setWrapStrategy(SpreadsheetApp.WrapStrategy.CLIP);
+
+    const totalCols = colIndex + ZONE_C_COUNT - 1;
+    const maxCols = sheet.getMaxColumns();
+
+    if (maxCols > totalCols) {
+      sheet.deleteColumns(totalCols + 1, maxCols - totalCols);
+    }
+
+    sheet.autoResizeColumns(1, totalCols);
+
+    for (let i = 1; i <= totalCols; i++) {
+       let w = sheet.getColumnWidth(i);
+       if (w > 35) sheet.setColumnWidth(i, w + PADDING_PIXELS);
+    }
+
+    Logger.log(`✅ Input Sheet '${tableName}' built successfully.`);
+  }
+};

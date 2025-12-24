@@ -1,0 +1,658 @@
+/**
+ * 📖 CONFIG SCHEMA (v3.0 - STRICT TYPING EDITION)
+ * The Single Source of Truth for Table Names, Field Types, and Sheet Layouts.
+ * Ref: ERD Module 1, 2, 3, 4 (Strict Date/Timestamp Protocol).
+ */
+const SCHEMA_DEFINITIONS = {
+  
+  // =========================================================
+  // 1. TABLE ID DICTIONARY
+  // Rule: Key === BQ Table Name === ERD Entity Name
+  // =========================================================
+  TABLE_IDS: {
+    // --- 📘 MODULE 1: PLANNING ---
+    BOM_Data:               'BOM_Data',
+    BOM_Data_Staging:       'BOM_Data_Staging',   
+    Production_Order:       'Production_Order',
+    Production_Order_Draft: 'Production_Order_Draft',
+    BOM_Order_List_Draft:   'BOM_Order_List_Draft',
+    BOM_Order_List_Staging: 'BOM_Order_List_Staging',
+    BOM_Order_List_Final:   'BOM_Order_List_Final',
+    Material_Demand_VIEW:   'Material_Demand_VIEW',
+
+    // --- ⚖️ MODULE 2: BALANCING ---
+    Stock_Data:             'Stock_Data',
+    Pegging_Allocations:    'Pegging_Allocations',
+    PR_Draft:               'PR_Draft',
+    Unified_Supply_Stack_VIEW: 'Unified_Supply_Stack_VIEW',
+
+    // --- 🧑‍💼 MODULE 3: PROCUREMENT ---
+    Supplier_Information:         'Supplier_Information',
+    Supplier_Information_Staging: 'Supplier_Information_Staging',
+    Supplier_Capacity:            'Supplier_Capacity',
+    Supplier_Capacity_Staging:    'Supplier_Capacity_Staging',
+    // Assign_Sourcing:              'Assign_Sourcing',
+    PR_Staging:                   'PR_Staging',
+    PR_Final:                     'PR_Final',
+    PO_Consolidation_Event:       'PO_Consolidation_Event',
+    PR_PO_Consolidation:          'PR_PO_Consolidation',
+    PO_Header:                    'PO_Header',
+    PO_Line:                      'PO_Line',
+
+    // --- 🚚 MODULE 4: EXECUTION ---
+    Stock_Count_Upload:     'Stock_Count_Upload',
+    Stock_Count_Staging:    'Stock_Count_Staging',
+    // Stock_Data is shared with M2
+    PO_Line_Tracking:       'PO_Line_Tracking',
+    Inventory_Variance_Log: 'Inventory_Variance_Log',
+    UI_Supplier_Portal:     'UI_Supplier_Portal',
+    Supplier_Feedback_Log:  'Supplier_Feedback_Log',
+    
+    // --- 🛠️ SYSTEM ---
+    System_Execution_Log:   'System_Execution_Log'
+  },
+
+  // =========================================================
+  // 2. TABLE SCHEMAS (Strict Typing from ERDs)
+  // =========================================================
+  TABLE_SCHEMAS: {
+    
+    // =========================================================
+    // 📘 MODULE 1: PLANNING
+    // =========================================================
+    
+    BOM_Data: {
+      primaryKey: ['BOM_UPDATE'],
+      schema: [
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'BOM', type: 'STRING' },
+        { name: 'PIC', type: 'STRING' },
+        { name: 'MAIN_GROUP', type: 'STRING' },
+        { name: 'SUB_GROUP', type: 'STRING' },
+        { name: 'BOM_DESCRIPTION', type: 'STRING' },
+        { name: 'BOM_VIETNAMESE_DESCRIPTION', type: 'STRING' },
+        { name: 'BOM_UNIT', type: 'STRING' },
+        { name: 'BOM_STATUS', type: 'STRING' },
+        // Audit
+        { name: 'UPDATED_BY', type: 'STRING' },
+        { name: 'UPDATED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    Production_Order_Draft: { 
+      // Input Table: All Strings for Robust Ingestion
+      tempSchema: [
+        { name: 'PRODUCTION_ORDER_ID', type: 'STRING' },
+        { name: 'CUSTOMER', type: 'STRING' },
+        { name: 'VPO', type: 'STRING' },
+        { name: 'PO', type: 'STRING' },
+        { name: 'SKU_NAME_VERSION', type: 'STRING' },
+        { name: 'SKU_CODE', type: 'STRING' },
+        { name: 'SKU_DESCRIPTION', type: 'STRING' },
+        { name: 'SKU_UNIT', type: 'STRING' },
+        // Dates (String)
+        { name: 'RECEIVED_VPO_DATE', type: 'STRING' },
+        { name: 'FINISHED_GOODS_ORDER_QTY', type: 'STRING' },
+        { name: 'REQUEST_FACTORY_FINISHED_DATE', type: 'STRING' },
+        { name: 'EX_FACTORY_DATE', type: 'STRING' },
+        { name: 'EXPECTED_TIME_OF_DEPARTURE', type: 'STRING' },
+        { name: 'WORK_IN_PROCESS_START_DATE', type: 'STRING' },
+        { name: 'PACKAGE_START_DATE', type: 'STRING' },
+        { name: 'FINISHED_DATE', type: 'STRING' },
+        // Status
+        { name: 'DATA_STATE', type: 'STRING' },
+        { name: 'COMPLETION_QTY', type: 'STRING' },
+        { name: 'COMPLETION_PERCENT', type: 'STRING' },
+        { name: 'COUNTRY', type: 'STRING' }
+      ]
+    },
+
+    BOM_Order_List_Draft: {
+      tempSchema: [
+        { name: 'PRODUCTION_ORDER_ID', type: 'STRING' },
+        { name: 'BOM', type: 'STRING' },
+        { name: 'BOM_CONSUMPTION', type: 'STRING' },
+        { name: 'BOM_TOLERANCE', type: 'STRING' },
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'DATE_CODE', type: 'STRING' },
+        { name: 'NOTE', type: 'STRING' }
+      ]
+    },
+
+    BOM_Order_List_Staging: {
+      schema: [
+        { name: 'STAGING_ID', type: 'STRING' },
+        { name: 'PRODUCTION_ORDER_ID', type: 'STRING' },
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'BOM', type: 'STRING' },
+        { name: 'BOM_CONSUMPTION', type: 'FLOAT' },
+        { name: 'BOM_TOLERANCE', type: 'FLOAT' },
+        { name: 'DATE_CODE', type: 'STRING' },
+        { name: 'NOTE', type: 'STRING' },
+        // Tech Flags
+        { name: 'IS_NEW_ITEM', type: 'STRING' },
+        { name: 'UPLOAD_BATCH_ID', type: 'STRING' },
+        { name: 'UPLOADED_AT', type: 'TIMESTAMP' },
+        { name: 'VALIDATION_STATUS', type: 'STRING' },
+        { name: 'ERROR_MESSAGE', type: 'STRING' }
+      ]
+    },
+
+    BOM_Data_Staging: {
+      schema: [
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'BOM', type: 'STRING' },
+        { name: 'PIC', type: 'STRING' },
+        { name: 'MAIN_GROUP', type: 'STRING' },
+        { name: 'SUB_GROUP', type: 'STRING' },
+        { name: 'BOM_DESCRIPTION', type: 'STRING' },
+        { name: 'BOM_VIETNAMESE_DESCRIPTION', type: 'STRING' },
+        { name: 'BOM_UNIT', type: 'STRING' },
+        { name: 'BOM_STATUS', type: 'STRING' },
+        { name: 'SOURCE', type: 'STRING' },
+        { name: 'INGESTED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    Production_Order: { 
+      // Final Table: Strict DATE for business days
+      primaryKey: ['PRODUCTION_ORDER_ID'],
+      schema: [
+        { name: 'PRODUCTION_ORDER_ID', type: 'STRING' },
+        { name: 'CUSTOMER', type: 'STRING' },
+        { name: 'VPO', type: 'STRING' },
+        { name: 'PO', type: 'STRING' },
+        { name: 'SKU_NAME_VERSION', type: 'STRING' },
+        { name: 'SKU_CODE', type: 'STRING' },
+        { name: 'SKU_DESCRIPTION', type: 'STRING' },
+        { name: 'SKU_UNIT', type: 'STRING' },
+        
+        // --- STRICT DATES ---
+        { name: 'RECEIVED_VPO_DATE', type: 'DATE' },
+        { name: 'FINISHED_GOODS_ORDER_QTY', type: 'FLOAT' },
+        { name: 'REQUEST_FACTORY_FINISHED_DATE', type: 'DATE' },
+        { name: 'EX_FACTORY_DATE', type: 'DATE' },
+        { name: 'EXPECTED_TIME_OF_DEPARTURE', type: 'DATE' },
+        { name: 'WORK_IN_PROCESS_START_DATE', type: 'DATE' },
+        { name: 'PACKAGE_START_DATE', type: 'DATE' },
+        { name: 'FINISHED_DATE', type: 'DATE' },
+
+        // --- STATUS & FLAGS ---
+        { name: 'DATA_STATE', type: 'STRING' },
+        { name: 'COMPLETION_QTY', type: 'FLOAT' },
+        { name: 'COMPLETION_PERCENT', type: 'FLOAT' },
+        { name: 'COUNTRY', type: 'STRING' },
+
+        // --- AUDIT TRAIL (TIMESTAMP) ---
+        { name: 'UPDATED_BY', type: 'STRING' },
+        { name: 'UPDATED_AT', type: 'TIMESTAMP' },
+        { name: 'VALID_FROM_TS', type: 'TIMESTAMP' },
+        { name: 'VALID_TO_TS', type: 'TIMESTAMP' }
+      ]
+    },
+
+    BOM_Order_List_Final: {
+      primaryKey: ['BOM_ORDER_LIST_FINAL_ID'],
+      schema: [
+        { name: 'BOM_ORDER_LIST_FINAL_ID', type: 'STRING' },
+        { name: 'PRODUCTION_ORDER_ID', type: 'STRING' },
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'BOM_CONSUMPTION', type: 'FLOAT' },
+        { name: 'BOM_TOLERANCE', type: 'FLOAT' },
+        { name: 'FULFILLMENT_MODE', type: 'STRING' },
+        { name: 'DATE_CODE', type: 'STRING' },
+        { name: 'NOTE', type: 'STRING' },
+        // Audit
+        { name: 'UPDATED_BY', type: 'STRING' },
+        { name: 'UPDATED_AT', type: 'TIMESTAMP' },
+        { name: 'VALID_FROM_TS', type: 'TIMESTAMP' },
+        { name: 'VALID_TO_TS', type: 'TIMESTAMP' }
+      ]
+    },
+
+    // =========================================================
+    // ⚖️ MODULE 2: BALANCING
+    // =========================================================
+
+    Stock_Data: {
+      primaryKey: ['STOCK_ID'],
+      schema: [
+        { name: 'STOCK_ID', type: 'STRING' },
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'BOM_VIETNAMESE_DESCRIPTION', type: 'STRING' },
+        { name: 'INVENTORY_QTY', type: 'FLOAT' },
+        
+        // STRICT DATE (The Monday)
+        { name: 'SNAPSHOT_DATE', type: 'DATE' },
+        
+        { name: 'FULFILLMENT_MODE', type: 'STRING' },
+        { name: 'UPDATED_BY', type: 'STRING' },
+        { name: 'UPDATED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    Pegging_Allocations: {
+      primaryKey: ['ALLOCATION_ID'],
+      schema: [
+        { name: 'ALLOCATION_ID', type: 'STRING' },
+        { name: 'CALCULATION_BATCH_ID', type: 'STRING' },
+        { name: 'DEMAND_ID', type: 'STRING' },
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'SUPPLY_SOURCE_ID', type: 'STRING' },
+        { name: 'ALLOCATION_TYPE', type: 'STRING' },
+        { name: 'ALLOCATED_QTY', type: 'FLOAT' },
+        { name: 'ALLOCATED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    PR_Draft: {
+      primaryKey: ['DRAFT_PR_ID'],
+      schema: [
+        { name: 'DRAFT_PR_ID', type: 'STRING' },
+        { name: 'DEMAND_ID', type: 'STRING' },
+        // 🟢 NEW: Traceability back to the specific Production Order/Batch
+        { name: 'VPO', type: 'STRING' },
+
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'SHORTAGE_QTY', type: 'FLOAT' },
+        { name: 'FULFILLMENT_MODE', type: 'STRING' },
+        { name: 'REQUEST_TYPE', type: 'STRING' },
+        
+        // STRICT DATE
+        { name: 'REQUESTED_DELIVERY_DATE', type: 'DATE' },
+        { name: 'CREATED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+    // =========================================================
+    // 🧑‍💼 MODULE 3: PROCUREMENT
+    // =========================================================
+
+    Supplier_Information: {
+      primaryKey: ['SUPPLIER_ID'],
+      schema: [
+        { name: 'SUPPLIER_ID', type: 'STRING' },
+        { name: 'SUPPLIER_NAME', type: 'STRING' },
+        { name: 'SUPPLIER_LOCATION_TYPE', type: 'STRING' },
+        { name: 'ADDRESS', type: 'STRING' },
+        { name: 'PRIMARY_CONTACT_NAME', type: 'STRING' },
+        { name: 'PRIMARY_CONTACT_TITLE', type: 'STRING' },
+        { name: 'MOBILE', type: 'STRING' },
+        { name: 'LANDPHONE', type: 'STRING' },
+        { name: 'TAX_ID', type: 'STRING' },
+        { name: 'BANK_NAME', type: 'STRING' },
+        { name: 'BANK_ACCOUNT_NUMBER', type: 'STRING' },
+        { name: 'CONTRACT_ID', type: 'STRING' },
+        
+        // STRICT DATES (Legal Contracts)
+        { name: 'CONTRACT_DATE', type: 'DATE' },
+        { name: 'CONTRACT_EXPIRATION_DATE', type: 'DATE' },
+        
+        { name: 'PAYMENT_TERMS', type: 'STRING' },
+        { name: 'SUPPLIER_STATUS', type: 'STRING' },
+        // Audit
+        { name: 'UPDATED_BY', type: 'STRING' },
+        { name: 'UPDATED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    Supplier_Information_Staging: {
+      schema: [
+        { name: 'SUPPLIER_ID', type: 'STRING' },
+        { name: 'SUPPLIER_NAME', type: 'STRING' },
+        { name: 'SUPPLIER_LOCATION_TYPE', type: 'STRING' },
+        { name: 'ADDRESS', type: 'STRING' },
+        { name: 'PRIMARY_CONTACT_NAME', type: 'STRING' },
+        { name: 'PRIMARY_CONTACT_TITLE', type: 'STRING' },
+        { name: 'MOBILE', type: 'STRING' },
+        { name: 'LANDPHONE', type: 'STRING' },
+        { name: 'TAX_ID', type: 'STRING' },
+        { name: 'BANK_NAME', type: 'STRING' },
+        { name: 'BANK_ACCOUNT_NUMBER', type: 'STRING' },
+        { name: 'CONTRACT_ID', type: 'STRING' },
+        { name: 'CONTRACT_DATE', type: 'STRING' }, 
+        { name: 'CONTRACT_EXPIRATION_DATE', type: 'STRING' }, 
+        { name: 'PAYMENT_TERMS', type: 'STRING' },
+        { name: 'SUPPLIER_STATUS', type: 'STRING' },
+        // Staging Specifics
+        { name: 'VALIDATION_STATUS', type: 'STRING' },
+        { name: 'ERROR_MESSAGE', type: 'STRING' },
+        { name: 'UPDATED_BY', type: 'STRING' },
+        { name: 'UPDATED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    Supplier_Capacity: {
+      primaryKey: ['CAPACITY_ID'],
+      schema: [
+        { name: 'CAPACITY_ID', type: 'STRING' },
+        { name: 'SUPPLIER_ID', type: 'STRING' },
+        { name: 'SUPPLIER_NAME', type: 'STRING' },
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'LEAD_TIME', type: 'FLOAT' },
+        { name: 'UNIT_PRICE', type: 'FLOAT' },
+        { name: 'MOQ', type: 'FLOAT' },
+        // Audit
+        { name: 'UPDATED_BY', type: 'STRING' },
+        { name: 'UPDATED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    Supplier_Capacity_Staging: {
+      schema: [
+        { name: 'SUPPLIER_ID', type: 'STRING' },
+        { name: 'SUPPLIER_NAME', type: 'STRING' },
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'LEAD_TIME', type: 'STRING' },
+        { name: 'UNIT_PRICE', type: 'STRING' },
+        { name: 'MOQ', type: 'STRING' },
+        { name: 'VALIDATION_STATUS', type: 'STRING' },
+        { name: 'ERROR_MESSAGE', type: 'STRING' },
+        { name: 'UPDATED_BY', type: 'STRING' },
+        { name: 'UPDATED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    // Assign_Sourcing: {
+    //     schema: [
+    //       { name: 'DRAFT_PR_ID',             type: 'STRING' },
+    //       { name: 'BOM_UPDATE',              type: 'STRING' },
+    //       { name: 'SUPPLIER_ID',             type: 'STRING' },
+    //       { name: 'SUPPLIER_NAME',           type: 'STRING' },
+    //       { name: 'FINAL_UNIT_PRICE',        type: 'FLOAT' },
+    //       { name: 'FINAL_LEAD_TIME',         type: 'INTEGER' },
+    //       { name: 'FINAL_ORDER_QTY',         type: 'FLOAT' },
+    //       { name: 'PROJECTED_ARRIVAL_DATE',  type: 'DATE' },
+    //       { name: 'REQUESTED_DELIVERY_DATE', type: 'DATE' },
+    //       { name: 'DELIVERY_RISK_FLAG',      type: 'STRING' },
+    //       { name: 'VALIDATION_STATUS',       type: 'STRING' },
+    //       { name: 'VALIDATION_LOG',          type: 'STRING' },
+    //       { name: 'ASSIGNED_BY',             type: 'STRING' },
+    //       { name: 'ASSIGNED_AT',             type: 'TIMESTAMP' }
+    //     ]
+    //   },
+
+    PR_Staging: {
+      // 🟢 CHANGE 4: PK is effectively DRAFT_PR_ID now
+      primaryKey: ['PR_STAGING_ID'], 
+      schema: [
+        { name: 'PR_STAGING_ID', type: 'STRING' }, // Will hold DRAFT_PR_ID
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'SUPPLIER_ID', type: 'STRING' },
+        { name: 'SUPPLIER_NAME', type: 'STRING' },
+        { name: 'QTY_TO_APPROVE', type: 'FLOAT' },
+        { name: 'FULFILLMENT_MODE', type: 'STRING' },
+        
+        // 🟢 CHANGE 3: Renamed to match Sheet
+        { name: 'FINAL_UNIT_PRICE', type: 'FLOAT' },
+        
+        { name: 'REQUESTED_DELIVERY_DATE', type: 'DATE' },
+        { name: 'VPO', type: 'STRING' },
+        
+        { name: 'VALIDATION_STATUS', type: 'STRING' },
+        
+        // 🟢 CHANGE 1: Renamed
+        { name: 'VALIDATION_LOG', type: 'STRING' },
+        
+        // 🟢 CHANGE 2: Added User
+        { name: 'PIC', type: 'STRING' },
+        { name: 'UPDATED_BY', type: 'STRING' },
+        { name: 'UPDATED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    PR_Final: {
+      primaryKey: ['PR_FINAL_ID'],
+      schema: [
+        { name: 'PR_FINAL_ID', type: 'STRING' },
+        { name: 'SUPPLIER_ID', type: 'STRING' },
+        { name: 'SUPPLIER_NAME', type: 'STRING' },
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'QTY_APPROVED', type: 'FLOAT' },
+        { name: 'FULFILLMENT_MODE', type: 'STRING' },
+        
+        // 🟢 FIX 1: Match ERD & Staging Name
+        { name: 'FINAL_UNIT_PRICE', type: 'FLOAT' }, 
+        
+        // STRICT DATE
+        { name: 'REQUESTED_DELIVERY_DATE', type: 'DATE' },
+        
+        { name: 'VPO', type: 'STRING' },
+        { name: 'CONSOLIDATION_STATUS', type: 'STRING' },
+        
+        // 🟢 FIX 2 & 3: Match ERD Audit Columns
+        { name: 'PIC', type: 'STRING' },
+        { name: 'UPDATED_BY', type: 'STRING' },
+        { name: 'UPDATED_AT', type: 'TIMESTAMP' } 
+      ]
+    },
+
+    PO_Consolidation_Event: {
+      primaryKey: ['CONSOLIDATION_BATCH_ID'],
+      schema: [
+        { name: 'CONSOLIDATION_BATCH_ID', type: 'STRING' },
+        { name: 'BUYER_PIC', type: 'STRING' },
+        { name: 'CONSOLIDATION_RULE', type: 'STRING' },
+        { name: 'CONSOLIDATED_AT', type: 'TIMESTAMP' },
+        { name: 'TOTAL_PR_COUNT', type: 'INTEGER' },
+        { name: 'TOTAL_PO_COUNT', type: 'INTEGER' }
+      ]
+    },
+
+    PR_PO_Consolidation: {
+      primaryKey: ['CONSOLIDATION_LINK_ID'],
+      schema: [
+        { name: 'CONSOLIDATION_LINK_ID', type: 'STRING' },
+        { name: 'CONSOLIDATION_BATCH_ID', type: 'STRING' },
+        { name: 'PR_FINAL_ID', type: 'STRING' },
+        { name: 'PO_DOCUMENT_ID', type: 'STRING' },
+        { name: 'CONSOLIDATION_REASON', type: 'STRING' },
+        { name: 'QTY_ALLOCATED_TO_PO', type: 'FLOAT' },
+        { name: 'LINKED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    PO_Header: {
+      primaryKey: ['PO_DOCUMENT_ID'],
+      schema: [
+        { name: 'PO_DOCUMENT_ID', type: 'STRING' },
+        { name: 'CONSOLIDATION_BATCH_ID', type: 'STRING' },
+        { name: 'SUPPLIER_ID', type: 'STRING' },
+        { name: 'SUPPLIER_NAME', type: 'STRING' },
+        { name: 'PO_NUMBER_REF', type: 'STRING' },
+        
+        // STRICT DATES (Legal)
+        { name: 'ORDER_DATE', type: 'DATE' },
+        
+        { name: 'TOTAL_AMOUNT', type: 'FLOAT' },
+        { name: 'LINE_COUNT', type: 'INTEGER' },
+        
+        // STRICT DATE (Calculated)
+        { name: 'PO_DUE_DATE', type: 'DATE' },
+        
+        { name: 'PO_STATUS', type: 'STRING' },
+        { name: 'FILELINK', type: 'STRING' },
+        { name: 'CREATED_BY', type: 'STRING' },
+        { name: 'CREATED_AT', type: 'TIMESTAMP' },
+        { name: 'ISSUED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    PO_Line: {
+      primaryKey: ['PO_LINE_ID'],
+      schema: [
+        { name: 'PO_LINE_ID', type: 'STRING' },
+        { name: 'PO_DOCUMENT_ID', type: 'STRING' },
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'FULFILLMENT_MODE', type: 'STRING' },
+        { name: 'PR_FINAL_ID', type: 'STRING' },
+        { name: 'ORDER_QTY', type: 'FLOAT' },
+        { name: 'UNIT_PRICE', type: 'FLOAT' },
+        { name: 'LINE_TOTAL', type: 'FLOAT' },
+        
+        // STRICT DATE (Inherited)
+        { name: 'REQUESTED_DELIVERY_DATE', type: 'DATE' },
+        
+        { name: 'VPO', type: 'STRING' },
+        { name: 'LINE_NUMBER', type: 'INTEGER' },
+        { name: 'CREATED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+// =========================================================
+    // 🚚 MODULE 4: EXECUTION
+    // =========================================================
+
+    Stock_Count_Upload: {
+      // Input Table ("Trash Bin")
+      // 🟢 CHANGE: SNAPSHOT_DATE -> UPLOADED_AT
+      tempSchema: [
+        { name: 'UPLOAD_ID', type: 'STRING' },
+        { name: 'UPLOAD_BATCH_ID', type: 'STRING' },
+        { name: 'WAREHOUSE_ID', type: 'STRING' },
+        { name: 'RAW_BOM_UPDATE', type: 'STRING' },
+        { name: 'BOM_VIETNAMESE_DESCRIPTION', type: 'STRING' },
+        { name: 'INPUT_UNIT_CODE', type: 'STRING' },
+        { name: 'RAW_QTY', type: 'FLOAT' },
+        { name: 'UPLOADED_BY', type: 'STRING' },
+        
+        // STRICT TIMESTAMP (System Audit)
+        { name: 'UPLOADED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    Stock_Count_Staging: {
+      schema: [
+        { name: 'STAGING_ID', type: 'STRING' },
+        { name: 'UPLOAD_BATCH_ID', type: 'STRING' },
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'BOM_VIETNAMESE_DESCRIPTION', type: 'STRING' },
+        { name: 'TOTAL_COUNT_QTY', type: 'FLOAT' },
+        
+        // STRICT DATE (The Monday Business Date)
+        { name: 'SNAPSHOT_DATE', type: 'DATE' }
+      ]
+    },
+
+    PO_Line_Tracking: {
+      primaryKey: ['PO_LINE_ID'],
+      schema: [
+        { name: 'PO_LINE_ID', type: 'STRING' },
+        { name: 'PO_DOCUMENT_ID', type: 'STRING' },
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'FULFILLMENT_MODE', type: 'STRING' },
+        { name: 'ORDER_QTY', type: 'FLOAT' },
+        
+        // 🟢 CRITICAL FIX: All Business Dates are strictly DATE
+        { name: 'REQUESTED_DELIVERY_DATE', type: 'DATE' },
+        { name: 'CURRENT_ETA', type: 'DATE' },
+        { name: 'AGREED_DELIVERY_DATE', type: 'DATE' },
+        
+        { name: 'STATUS', type: 'STRING' },
+        { name: 'CLOSURE_REASON', type: 'STRING' },
+        { name: 'IS_ACTIVE', type: 'BOOLEAN' },
+        
+        // Audit remains TIMESTAMP
+        { name: 'INITIALIZED_AT', type: 'TIMESTAMP' },
+        { name: 'LAST_UPDATED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    Inventory_Variance_Log: {
+      primaryKey: ['VARIANCE_ID'],
+      schema: [
+        { name: 'VARIANCE_ID', type: 'STRING' },
+        
+        // STRICT DATE
+        { name: 'SNAPSHOT_DATE', type: 'DATE' },
+        
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'IMPLIED_RECEIPTS', type: 'FLOAT' },
+        { name: 'PO_PROMISE_QTY', type: 'FLOAT' },
+        { name: 'VARIANCE_GAP', type: 'FLOAT' },
+        { name: 'VARIANCE_CATEGORY', type: 'STRING' },
+        { name: 'LOGGED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    UI_Supplier_Portal: {
+      // GSheet Mirror - Input
+      tempSchema: [
+        { name: 'ROW_ID', type: 'STRING' },
+        { name: 'UPLOAD_BATCH_ID', type: 'STRING' },
+        // Context
+        { name: 'PO_LINE_ID', type: 'STRING' },
+        { name: 'PO_NUMBER', type: 'STRING' },
+        { name: 'SUPPLIER_NAME', type: 'STRING' },
+        { name: 'BOM_UPDATE', type: 'STRING' },
+        { name: 'ORDER_QTY', type: 'FLOAT' },
+        { name: 'CURRENT_ETA', type: 'STRING' }, 
+        { name: 'AGREED_DELIVERY_DATE', type: 'STRING' },
+        { name: 'STATUS', type: 'STRING' },
+        
+        // User Inputs (STRING for Robust Ingestion)
+        { name: 'NEW_CURRENT_ETA', type: 'STRING' },
+        { name: 'NEW_AGREED_DELIVERY_DATE', type: 'STRING' },
+        
+        { name: 'FEEDBACK_STATUS', type: 'STRING' },
+        { name: 'NOTE', type: 'STRING' },
+        { name: 'VALIDATION_STATUS', type: 'STRING' },
+        { name: 'LAST_SYNCED_AT', type: 'TIMESTAMP' }
+      ]
+    },
+
+    Supplier_Feedback_Log: {
+      primaryKey: ['FEEDBACK_LOG_ID'],
+      schema: [
+        { name: 'FEEDBACK_LOG_ID', type: 'STRING' },
+        { name: 'UPLOAD_BATCH_ID', type: 'STRING' },
+        { name: 'SUPPLIER_ID', type: 'STRING' },
+        { name: 'SUPPLIER_NAME', type: 'STRING' },
+        { name: 'PO_LINE_ID', type: 'STRING' },
+        { name: 'NEW_CONFIRMED_QTY', type: 'FLOAT' },
+        
+        // STRICT DATES (The new truth)
+        { name: 'NEW_AGREED_DELIVERY_DATE', type: 'DATE' },
+        { name: 'NEW_CURRENT_ETA', type: 'DATE' },
+        
+        { name: 'FEEDBACK_STATUS', type: 'STRING' },
+        { name: 'UPDATED_BY', type: 'STRING' },
+        { name: 'LOGGED_AT', type: 'TIMESTAMP' },
+        { name: 'NOTE', type: 'STRING' },
+        { name: 'SOURCE_TYPE', type: 'STRING' }
+      ]
+    },
+
+    // =========================================================
+    // 🛠️ SYSTEM
+    // =========================================================
+    System_Execution_Log: {
+      schema: [
+        { name: 'BATCH_ID', type: 'STRING' },
+        { name: 'MODULE_ID', type: 'STRING' },
+        { name: 'STEP_ID', type: 'INTEGER' },
+        { name: 'STEP_NAME', type: 'STRING' },
+        { name: 'STATUS', type: 'STRING' },
+        { name: 'DURATION_SEC', type: 'FLOAT' },
+        { name: 'ERROR_MESSAGE', type: 'STRING' },
+        { name: 'LOGGED_AT', type: 'TIMESTAMP' }
+      ]
+    }
+  },
+
+  // =========================================================
+  // 3. SHEET LAYOUTS (Standard)
+  // =========================================================
+  SHEET_LAYOUTS: {
+    DEFAULT: {
+      startDelimiterHeader: 'RAW_START',
+      endDelimiterHeader: 'RAW_END'
+    }
+  }
+};
+
+// =========================================================
+// 4. PUBLIC ACCESSOR
+// =========================================================
+function getCoreSchema() {
+  return SCHEMA_DEFINITIONS;
+}

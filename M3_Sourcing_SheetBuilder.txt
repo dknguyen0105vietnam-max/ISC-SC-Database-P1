@@ -1,0 +1,262 @@
+/* -------------------------------------------------------------------------
+ * FILE: ISC_Module_M3/M3_Sourcing_SheetBuilder.gs
+ * DESCRIPTION: Builds the "Assign_Sourcing" interface (Phase 2.1 Update).
+ * ------------------------------------------------------------------------- */
+
+const SOURCING_CONFIG = {
+  SHEET_NAME: 'Assign_Sourcing',
+  REF_MASTER_SHEET: 'Ref_Supplier_Master',
+  REF_CAPACITY_SHEET: 'Ref_Supplier_Capacity',
+
+  // 🎨 VISUALS
+  COLORS: {
+    HEADER_ZONE_A: '#d9ead3', // Header Green
+    HEADER_ZONE_B: '#cfe2f3', // Header Blue
+    HEADER_TEXT: '#000000',   // Black Text for Headers
+    PILLAR: '#000000',        // Black Divider
+    PILLAR_TEXT: '#ffffff',   // White Text for Pillars
+    LOCKED_BG: '#f3f3f3',     // Light Grey for Read-Only Data
+    INPUT_BG: '#ffffff',      // White for Editable Data
+    WARNING_BG: '#fff2cc',    // Yellow for alerts
+    ERROR_BG: '#f4cccc',      // Red for alerts
+    FORMULA_BG: '#ffff00'     // 🟡 Yellow for Formula Cells
+  },
+
+  // 📐 COLUMN MAP (1-based Index)
+  // ZONE A (13) -> PILLAR (14) -> ZONE B (15+)
+  LAYOUT: {
+    ZONE_A_START: 1,
+    ZONE_A_COUNT: 13,
+    PILLAR_1_COL: 14,
+    ZONE_B_START: 15,
+    ZONE_B_COUNT: 15, 
+    PILLAR_2_COL: 30,
+
+    // 🔑 Key User Input Columns (Indices based on full sheet)
+    INPUT_COLS: [
+      23, // W: ASSIGNED_SUPPLIER_NAME 
+      26, // Z: UNIT_PRICE_OVERRIDE
+      28  // AB: APPLIED_LEAD_TIME_OVERRIDE
+    ],
+
+    // 🕵️ Ref Sheet Column Map
+    REF_MAP: {
+      NAME_COL: 'C',
+      BOM_COL: 'D',
+      PRICE_COL: 'F',
+      LEAD_COL: 'E',
+      MOQ_COL: 'G'
+    }
+  }
+};
+
+var M3_Sourcing_SheetBuilder = {
+
+  buildSourcingInterface: function() {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    let sheet = ss.getSheetByName(SOURCING_CONFIG.SHEET_NAME);
+    if (!sheet) sheet = ss.insertSheet(SOURCING_CONFIG.SHEET_NAME);
+
+    Logger.log("🏗️ Starting Build: Assign_Sourcing (Reordered VPO)");
+
+    this._resetSheet(sheet);
+    this._buildHeaders(sheet);
+    this._injectSmartFormulas(sheet);
+    this._applyDropdowns(ss, sheet);
+    this._applyFormatting(sheet);
+    this._applyProtection(sheet);
+    Logger.log("✅ Build Complete: Assign_Sourcing");
+  },
+
+  _resetSheet: function(sheet) {
+    sheet.clear();
+    sheet.clearNotes();
+    sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET).forEach(p => p.remove());
+    sheet.setFrozenRows(2);
+    sheet.setFrozenColumns(0);
+  },
+
+  _buildHeaders: function(sheet) {
+    const headers = [
+      // ZONE A: SYSTEM (Cols 1-13)
+      "DRAFT_PR_ID",                // A (1)
+      "BOM_UPDATE",                 // B (2)
+      "VPO",                        // C (3) 🟢 REORDERED
+      "FULFILLMENT_MODE",           // D (4) 🟢 REORDERED
+      "SUPPLIER_ID",                // E (5)
+      "SUPPLIER_NAME",              // F (6)
+      "FINAL_UNIT_PRICE",           // G (7)
+      "FINAL_LEAD_TIME",            // H (8)
+      "FINAL_ORDER_QTY",            // I (9)
+      "PROJECTED_ARRIVAL_DATE",     // J (10)
+      "REQUESTED_DELIVERY_DATE",    // K (11)
+      "DELIVERY_RISK_FLAG",         // L (12)
+      "SUPPLIER_CHECK",             // M (13) 🟢 RENAMED from VALIDATION_CHECK
+      
+      // PILLAR 1 (Col 14)
+      "RAW_START",
+
+      // ZONE B: USER (Cols 15-29)
+      "DRAFT_PR_ID_LNK",          // O (15)
+      "BOM_CTX",                  // P (16)
+      "VPO_CTX",                  // Q (17) 
+      "FULFILLMENT_MODE_CTX",     // R (18)
+      "PIC",                      // S (19)
+      "BOM_DESCRIPTION",          // T (20)
+      "SHORTAGE_QTY",             // U (21)
+      "REQUESTED_DELIVERY_DATE",  // V (22)
+      "ASSIGNED_SUPPLIER_NAME",   // W (23) - Dropdown
+      "KNOWN_CAPACITY_OPTIONS",   // X (24)
+      "STANDARD_PRICE_REF",       // Y (25) - Formula
+      "UNIT_PRICE_OVERRIDE",      // Z (26)
+      "STANDARD_LEAD_TIME_REF",   // AA (27) - Formula
+      "APPLIED_LEAD_TIME_OVERRIDE", // AB (28)
+      "STANDARD_MOQ_REF",         // AC (29) - Formula
+
+      // PILLAR 2 (Col 30)
+      "RAW_END"
+    ];
+
+    const headerRange = sheet.getRange(1, 1, 1, headers.length);
+    headerRange.setValues([headers])
+      .setFontWeight("bold")
+      .setHorizontalAlignment("center")
+      .setVerticalAlignment("middle");
+
+    // Color Logic
+    // Zone A (1-13)
+    sheet.getRange(1, 1, 1, 13).setBackground(SOURCING_CONFIG.COLORS.HEADER_ZONE_A);
+    // Pillar 1 (14)
+    sheet.getRange(1, 14).setBackground(SOURCING_CONFIG.COLORS.PILLAR).setFontColor(SOURCING_CONFIG.COLORS.PILLAR_TEXT);
+    // Zone B (15-29)
+    sheet.getRange(1, 15, 1, 15).setBackground(SOURCING_CONFIG.COLORS.HEADER_ZONE_B);
+    // Pillar 2 (30)
+    sheet.getRange(1, 30).setBackground(SOURCING_CONFIG.COLORS.PILLAR).setFontColor(SOURCING_CONFIG.COLORS.PILLAR_TEXT);
+
+    // 🟢 HIDE TECHNICAL COLUMNS
+    // Zone A: Hide ID (1). Keep VPO/Mode visible.
+    sheet.hideColumns(1);
+    // Zone B: Hide Context Links (15, 16, 17, 18)
+    sheet.hideColumns(15, 4);
+  },
+
+  _injectSmartFormulas: function(sheet) {
+    const maxRows = sheet.getMaxRows();
+    const REF = SOURCING_CONFIG.REF_MASTER_SHEET;
+    const CAP = SOURCING_CONFIG.REF_CAPACITY_SHEET;
+    const MAP = SOURCING_CONFIG.LAYOUT.REF_MAP;
+
+    // --- FORMULA DEFINITIONS (REVISED MAP) ---
+    // ZONE B INPUTS: O=15(Link), P=16(BOM), Q=17(VPO), R=18(Mode), W=23(Supp), Z=26(OverPrice), AB=28(OverLead), AC=29(RefMOQ)
+
+    const formulas = {};
+    // --- ZONE A: SYSTEM LOGIC ---
+    
+    // A2: DRAFT_PR_ID (Mirrors O)
+    formulas['A2'] = '=ARRAYFORMULA(IF(O2:O="", "", O2:O))';
+    // B2: BOM_UPDATE (Mirrors P)
+    formulas['B2'] = '=ARRAYFORMULA(IF(O2:O="", "", P2:P))';
+    // C2: VPO (Mirrors Q)
+    formulas['C2'] = '=ARRAYFORMULA(IF(O2:O="", "", Q2:Q))';
+    // D2: FULFILLMENT_MODE (Mirrors R)
+    formulas['D2'] = '=ARRAYFORMULA(IF(O2:O="", "", R2:R))';
+    // E2: SUPPLIER_ID (Lookup from W)
+    formulas['E2'] = `=ARRAYFORMULA(IF(O2:O="", "", IFNA(XLOOKUP(W2:W, ${REF}!B:B, ${REF}!A:A), "MISSING_ID")))`;
+    // F2: SUPPLIER_NAME (Mirror W)
+    formulas['F2'] = '=ARRAYFORMULA(IF(O2:O="", "", W2:W))';
+    // G2: FINAL_UNIT_PRICE (Z or Y)
+    formulas['G2'] = '=ARRAYFORMULA(IF(O2:O="", "", IF(ISNUMBER(Z2:Z), Z2:Z, Y2:Y)))';
+    // H2: FINAL_LEAD_TIME (AB or AA)
+    formulas['H2'] = '=ARRAYFORMULA(IF(O2:O="", "", IF(ISNUMBER(AB2:AB), AB2:AB, AA2:AA)))';
+    // I2: FINAL_ORDER_QTY (Shortage U / MOQ AC)
+    formulas['I2'] = '=ARRAYFORMULA(IF(O2:O="", "", CEILING(U2:U, IF((AC2:AC="")+(AC2:AC=0), 1, AC2:AC))))';
+    // J2: PROJECTED_ARRIVAL_DATE (Today + Lead)
+    formulas['J2'] = '=ARRAYFORMULA(IF(O2:O="", "", TODAY() + H2:H))';
+    // K2: REQUESTED_DELIVERY_DATE (Mirror V)
+    formulas['K2'] = '=ARRAYFORMULA(IF(O2:O="", "", V2:V))';
+    // L2: DELIVERY_RISK_FLAG (J vs K)
+    formulas['L2'] = '=ARRAYFORMULA(IF(O2:O="", "", IF(J2:J > K2:K, "LATE", "OK")))';
+    
+    // M2: SUPPLIER_CHECK (E vs O) 🟢 RENAMED
+    // Check if Supplier ID (E) is missing. If OK, returns TRUE.
+    formulas['M2'] = '=ARRAYFORMULA(IF(O2:O="", "", IF((E2:E="MISSING_ID") + (E2:E=""), "FALSE", "TRUE")))';
+
+    // --- ZONE B: LOOKUP LOGIC ---
+    // Lookup Key: Name (W) + BOM (P)
+    const lookupKey = `W2:W & P2:P`;
+    const refKey = `${CAP}!${MAP.NAME_COL}:${MAP.NAME_COL} & ${CAP}!${MAP.BOM_COL}:${MAP.BOM_COL}`;
+
+    // Y2: STANDARD_PRICE_REF (Col 25)
+    formulas['Y2'] = `=ARRAYFORMULA(IF(O2:O="", "", IFNA(XLOOKUP(${lookupKey}, ${refKey}, ${CAP}!${MAP.PRICE_COL}:${MAP.PRICE_COL}), 0)))`;
+    // AA2: STANDARD_LEAD_TIME_REF (Col 27)
+    formulas['AA2'] = `=ARRAYFORMULA(IF(O2:O="", "", IFNA(XLOOKUP(${lookupKey}, ${refKey}, ${CAP}!${MAP.LEAD_COL}:${MAP.LEAD_COL}), 0)))`;
+    // AC2: STANDARD_MOQ_REF (Col 29)
+    formulas['AC2'] = `=ARRAYFORMULA(IF(O2:O="", "", IFNA(XLOOKUP(${lookupKey}, ${refKey}, ${CAP}!${MAP.MOQ_COL}:${MAP.MOQ_COL}), 1)))`;
+
+    // --- CLEAR PATH ---
+    // Clear Cols 1-13 (Zone A) and 25, 27, 29 (Y, AA, AC)
+    const formulaCols = [1,2,3,4,5,6,7,8,9,10,11,12,13, 25, 27, 29];
+    if (maxRows > 2) {
+      formulaCols.forEach(colIndex => {
+        sheet.getRange(3, colIndex, maxRows - 2).clearContent();
+      });
+    }
+
+    // --- INJECT ---
+    for (let cellKey in formulas) {
+      sheet.getRange(cellKey).setFormula(formulas[cellKey]);
+    }
+  },
+
+  _applyDropdowns: function(ss, sheet) {
+    const refSheet = ss.getSheetByName(SOURCING_CONFIG.REF_MASTER_SHEET);
+    if (!refSheet) return;
+    const rule = SpreadsheetApp.newDataValidation()
+      .requireValueInRange(refSheet.getRange("B2:B"))
+      .setAllowInvalid(true)
+      .build();
+    // ASSIGNED_SUPPLIER_NAME is now Col 23 (W)
+    sheet.getRange(2, 23, 1000, 1).setDataValidation(rule);
+  },
+
+  _applyFormatting: function(sheet) {
+    const rows = 1000;
+    const YELLOW = SOURCING_CONFIG.COLORS.FORMULA_BG;
+    // 1. BLACKOUT THE PILLARS (14 and 30)
+    sheet.getRange(1, 14, rows, 1).setBackground(SOURCING_CONFIG.COLORS.PILLAR); 
+    sheet.getRange(1, 30, rows, 1).setBackground(SOURCING_CONFIG.COLORS.PILLAR);
+    // 2. GREY OUT LOCKED COLUMNS IN ZONE B
+    // Start at 15 (O), width 15
+    sheet.getRange(2, 15, rows, 15).setBackground(SOURCING_CONFIG.COLORS.LOCKED_BG);
+    // 3. WHITELIST INPUT ISLANDS
+    SOURCING_CONFIG.LAYOUT.INPUT_COLS.forEach(col => {
+      sheet.getRange(2, col, rows, 1).setBackground(SOURCING_CONFIG.COLORS.INPUT_BG);
+    });
+    // 4. HIGHLIGHT FORMULA ROW (Row 2)
+    // Zone A (1-13)
+    sheet.getRange(2, 1, 1, 13).setBackground(YELLOW);
+    // Zone B Ref Formulas (Y, AA, AC -> 25, 27, 29)
+    sheet.getRange(2, 25).setBackground(YELLOW);
+    sheet.getRange(2, 27).setBackground(YELLOW);
+    sheet.getRange(2, 29).setBackground(YELLOW);
+
+    // 5. Conditional Formatting
+    // "Missing Price" Warning (Check Col Y/25) on Supplier Name (Col W/23)
+    const rangeName = sheet.getRange(2, 23, rows, 1);
+    const rulePrice = SpreadsheetApp.newConditionalFormatRule()
+      .whenFormulaSatisfied('=Y2=0') 
+      .setBackground(SOURCING_CONFIG.COLORS.WARNING_BG)
+      .setFontColor('#bf9000')
+      .setRanges([rangeName])
+      .build();
+    sheet.setConditionalFormatRules([rulePrice]);
+  },
+
+  _applyProtection: function(sheet) {
+    const protection = sheet.protect().setDescription('System Locked');
+    const editableRanges = SOURCING_CONFIG.LAYOUT.INPUT_COLS.map(col => {
+      return sheet.getRange(2, col, 1000, 1);
+    });
+    protection.setUnprotectedRanges(editableRanges);
+  }
+};

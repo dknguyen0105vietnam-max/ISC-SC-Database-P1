@@ -1,0 +1,318 @@
+/* [FILE: ISC_Module_M3/M3_Sourcing_Main.gs] */
+
+const SOURCING_CONSTANTS = {
+  SHEET_NAME: 'Assign_Sourcing',
+  VIEW_NAME: 'Sourcing_Feed_VIEW',
+  REF_MASTER: 'Ref_Supplier_Master',
+  REF_CAPACITY: 'Ref_Supplier_Capacity'
+};
+
+/**
+ * 🛒 MENU CREATOR
+ */
+function createSourcingMenu() {
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu('🛒 ISC Sourcing')
+    .addItem('🔄 Refresh Dashboard (Clear & Load)', 'refreshSourcingDashboard')
+    .addItem('🚀 Submit Sourcing Decisions', 'runSourcingUpload')
+    .addSeparator()
+    .addItem('🔧 Admin: Rebuild Sheet', 'launchSourcingBuilder')
+    .addToUi();
+}
+
+/**
+ * 🏗️ ADMIN TRIGGER
+ */
+function launchSourcingBuilder() {
+  M3_Sourcing_SheetBuilder.buildSourcingInterface();
+}
+
+/**
+ * 🟢 MASTER FUNCTION: REFRESH DASHBOARD
+ */
+function refreshSourcingDashboard() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ui = SpreadsheetApp.getUi();
+
+  if (ui.alert('🔄 Refresh Sourcing Dashboard?', 'This will CLEAR Zone B, load new requests, and REPAIR formulas.\nAre you sure?', ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+
+  try {
+    const sheet = ss.getSheetByName(SOURCING_CONSTANTS.SHEET_NAME);
+    if (!sheet) throw new Error(`Sheet '${SOURCING_CONSTANTS.SHEET_NAME}' not found.`);
+
+    const zoneConfig = _getDynamicZoneConfig(sheet);
+    
+    _clearZoneB(sheet, zoneConfig);
+    _loadPendingPRsToSheet(sheet, zoneConfig);
+    _repairFormulasAndFormatting(sheet);
+    
+    ss.toast("Dashboard refreshed & formulas repaired.", "Sourcing System");
+
+  } catch (e) {
+    ui.alert('❌ Error', e.message, ui.ButtonSet.OK);
+    ISC_SCM_Core_Lib.logError('M3_SOURCING_REFRESH', e);
+  }
+}
+
+/**
+ * 🚀 MAIN ACTION: UPLOAD SOURCING DECISIONS (Optimized)
+ * Pushes validated sourcing decisions from Zone A to BigQuery (PR_Staging).
+ * * SPEED UPDATE: Checks 'TRUE' status (Memory) before 'Visibility' (API).
+ */
+function runSourcingUpload() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SOURCING_CONSTANTS.SHEET_NAME);
+  const ui = SpreadsheetApp.getUi();
+  const userEmail = Session.getActiveUser().getEmail();
+
+  // 1. CONFIRMATION
+  if (ui.alert('🚀 Submit Sourcing?', 'This will upload the *Visible* rows where "Check" is TRUE.\nProceed?', ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+
+  try {
+    // 2. READ ZONE A
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 3) throw new Error("No data to upload.");
+
+    const startRow = 3;
+    // Get all data at once (Fast)
+    const dataRange = sheet.getRange(startRow, 1, lastRow - 2, 13);
+    const values = dataRange.getValues();
+
+    // 3. FILTER & TRANSFORM
+    const uploadRows = [];
+    
+    values.forEach((row, index) => {
+      // Extract data purely in memory
+      const [
+        draftId, bomUpdate, vpo, fulfillmentMode, supplierId, supplierName, 
+        finalPrice, finalLead, finalQty, projDate, reqDate, risk, check
+      ] = row;
+
+      // ⚡ GATE 1: CHECKBOX (Zero Latency)
+      // We check this FIRST. If it's not 'TRUE', we skip immediately.
+      // We don't waste time asking the API if it's hidden.
+      if (String(check).toUpperCase() !== 'TRUE') {
+        return; 
+      }
+
+      // 🛡️ GATE 0: VISIBILITY CHECK (API Latency)
+      // We only pay the performance cost for the rows that passed Gate 1.
+      const currentSheetRow = startRow + index;
+      if (sheet.isRowHiddenByFilter(currentSheetRow)) {
+        return; // It's checked, BUT it's hidden. Safety Trigger: Skip it.
+      }
+
+      // --- LOGIC PROCEEDS ONLY FOR "VISIBLE + TRUE" ROWS ---
+
+      // Robust Date Handling
+      let safeReqDate = null;
+      if (reqDate instanceof Date) {
+        safeReqDate = reqDate;
+      } else if (reqDate && String(reqDate).trim() !== "") {
+        safeReqDate = new Date(reqDate);
+      }
+
+      // Construct Payload
+      uploadRows.push({
+        PR_STAGING_ID: draftId,
+        BOM_UPDATE: bomUpdate,
+        SUPPLIER_ID: supplierId,
+        SUPPLIER_NAME: supplierName,
+        
+        QTY_TO_APPROVE: Number(finalQty),
+        FULFILLMENT_MODE: fulfillmentMode,
+        FINAL_UNIT_PRICE: Number(finalPrice),
+        
+        REQUESTED_DELIVERY_DATE: safeReqDate,
+        VPO: vpo,
+        
+        VALIDATION_STATUS: 'PENDING',
+        VALIDATION_LOG: 'OK',
+        
+        UPDATED_BY: userEmail,
+        UPDATED_AT: new Date()
+      });
+    });
+
+    if (uploadRows.length === 0) {
+      ui.alert('⚠️ No Valid Rows', 'No visible rows marked "TRUE" found.', ui.ButtonSet.OK);
+      return;
+    }
+
+    // 4. PUSH TO BIGQUERY
+    _batchInsertToBQ('PR_Staging', uploadRows);
+
+    // 5. TRIGGER MERGE
+    const config = ISC_SCM_Core_Lib.getCoreConfig();
+    const spName = 'SP_M3_MERGE_PR_DECISIONS'; 
+    const sqlQuery = `CALL \`${config.connection.PROJECT_ID}.${config.connection.DATASET_ID}.${spName}\`()`;
+    
+    ISC_SCM_Core_Lib.runWriteQuery(sqlQuery);
+
+    ss.toast(`🚀 Uploaded ${uploadRows.length} decisions.`, "Sourcing System");
+
+  } catch (e) {
+    ISC_SCM_Core_Lib.logError('M3_UPLOAD_FAIL', e);
+    ui.alert('❌ Upload Failed', e.message, ui.ButtonSet.OK);
+  }
+}
+
+// =========================================================
+// 🛠️ HELPERS
+// =========================================================
+
+/**
+ * 💉 BQ BATCH INSERTER
+ * Ported from M3_Main.gs to handle Schema Types & Chunking.
+ */
+function _batchInsertToBQ(tableName, rows) {
+  if (!rows || rows.length === 0) return;
+
+  const config = ISC_SCM_Core_Lib.getCoreConfig();
+  const dataset = `${config.connection.PROJECT_ID}.${config.connection.DATASET_ID}`;
+
+  // 1. Get Schema
+  const tableDef = config.schemas[tableName];
+  if (!tableDef) throw new Error(`Schema definition missing for table: ${tableName}`);
+  const tableSchema = tableDef.schema; 
+
+  // 2. Determine Columns based on first row
+  const sampleRow = rows[0];
+  const columns = Object.keys(sampleRow).filter(k => tableSchema.some(f => f.name === k));
+
+  // 3. Batch Process
+  const CHUNK_SIZE = 100;
+  for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
+    const chunk = rows.slice(i, i + CHUNK_SIZE);
+    
+    const valuesList = chunk.map(row => {
+      const vals = columns.map(col => {
+        let val = row[col];
+        const fieldDef = tableSchema.find(f => f.name === col);
+        
+        // Handle Nulls
+        if (val === null || val === undefined || val === '') return 'NULL';
+
+        // 🟢 SMART DATE FIX
+        if (val instanceof Date) {
+          if (fieldDef.type === 'TIMESTAMP' || fieldDef.type === 'DATETIME') {
+            val = Utilities.formatDate(val, Session.getScriptTimeZone(), "yyyy-MM-dd HH:mm:ss");
+          } else {
+            val = Utilities.formatDate(val, Session.getScriptTimeZone(), "yyyy-MM-dd");
+          }
+        }
+
+        // String Escape
+        if (['STRING', 'DATE', 'TIMESTAMP', 'DATETIME'].includes(fieldDef.type)) {
+          const cleanVal = String(val).replace(/'/g, "\\'").replace(/\n/g, " ");
+          return `'${cleanVal}'`;
+        }
+        return val;
+      });
+      return `(${vals.join(',')})`;
+    });
+
+    // 4. Execute Write
+    const sql = `INSERT INTO \`${dataset}.${tableName}\` (${columns.join(',')}) VALUES ${valuesList.join(',')}`;
+    ISC_SCM_Core_Lib.runWriteQuery(sql);
+  }
+}
+
+function _getDynamicZoneConfig(sheet) {
+  const lastCol = sheet.getLastColumn();
+  if (lastCol < 1) throw new Error("Sheet is empty.");
+  
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  const rawStartIdx = headers.indexOf('RAW_START');
+  const rawEndIdx = headers.indexOf('RAW_END');
+  
+  if (rawStartIdx === -1 || rawEndIdx === -1) throw new Error("Critical Error: Missing 'RAW_START' or 'RAW_END' pillars.");
+  
+  return {
+    startCol: rawStartIdx + 2, 
+    width: rawEndIdx - rawStartIdx - 1
+  };
+}
+
+function _clearZoneB(sheet, config) {
+  const lastRow = sheet.getMaxRows();
+  if (lastRow > 2) {
+    sheet.getRange(3, config.startCol, lastRow - 2, config.width).clearContent();
+  }
+}
+
+function _loadPendingPRsToSheet(sheet, config) {
+  const coreConfig = ISC_SCM_Core_Lib.getCoreConfig();
+  const sql = `
+    SELECT 
+      DRAFT_PR_ID, BOM_UPDATE, VPO, FULFILLMENT_MODE, PIC, 
+      BOM_DESCRIPTION, SHORTAGE_QTY, REQUESTED_DELIVERY_DATE,
+      ASSIGNED_SUPPLIER_NAME, KNOWN_CAPACITY_OPTIONS
+    FROM \`${coreConfig.connection.PROJECT_ID}.${coreConfig.connection.DATASET_ID}.${SOURCING_CONSTANTS.VIEW_NAME}\`
+    ORDER BY REQUESTED_DELIVERY_DATE ASC
+  `;
+  
+  const queryRows = ISC_SCM_Core_Lib.runReadQueryMapped(sql);
+  
+  if (!queryRows || queryRows.length === 0) {
+    SpreadsheetApp.getActiveSpreadsheet().toast("No pending items found.", "Sourcing");
+    return;
+  }
+
+  const writeData = queryRows.map(row => [
+    row.DRAFT_PR_ID,
+    row.BOM_UPDATE,
+    row.VPO || "",              
+    row.FULFILLMENT_MODE || "", 
+    row.PIC || "",              
+    row.BOM_DESCRIPTION,        
+    Number(row.SHORTAGE_QTY),   
+    row.REQUESTED_DELIVERY_DATE ? new Date(row.REQUESTED_DELIVERY_DATE) : "", 
+    row.ASSIGNED_SUPPLIER_NAME || "", 
+    row.KNOWN_CAPACITY_OPTIONS || ""  
+  ]);
+
+  const startRow = 3;
+  sheet.getRange(startRow, config.startCol, writeData.length, writeData[0].length).setValues(writeData);
+}
+
+function _repairFormulasAndFormatting(sheet) {
+  const REF = SOURCING_CONSTANTS.REF_MASTER;
+  const CAP = SOURCING_CONSTANTS.REF_CAPACITY;
+  const YELLOW = "#ffff00";
+
+  // Zone A
+  sheet.getRange("A2").setFormula('=ARRAYFORMULA(IF(O2:O="", "", O2:O))');
+  sheet.getRange("B2").setFormula('=ARRAYFORMULA(IF(O2:O="", "", P2:P))');
+  sheet.getRange("C2").setFormula('=ARRAYFORMULA(IF(O2:O="", "", Q2:Q))');
+  sheet.getRange("D2").setFormula('=ARRAYFORMULA(IF(O2:O="", "", R2:R))');
+  sheet.getRange("E2").setFormula(`=ARRAYFORMULA(IF(O2:O="", "", IFNA(XLOOKUP(W2:W, ${REF}!B:B, ${REF}!A:A), "MISSING_ID")))`);
+  sheet.getRange("F2").setFormula('=ARRAYFORMULA(IF(O2:O="", "", W2:W))');
+  sheet.getRange("G2").setFormula('=ARRAYFORMULA(IF(O2:O="", "", IF(ISNUMBER(Z2:Z), Z2:Z, Y2:Y)))');
+  sheet.getRange("H2").setFormula('=ARRAYFORMULA(IF(O2:O="", "", IF(ISNUMBER(AB2:AB), AB2:AB, AA2:AA)))');
+  sheet.getRange("I2").setFormula('=ARRAYFORMULA(IF(O2:O="", "", CEILING(U2:U, IF((AC2:AC="")+(AC2:AC=0), 1, AC2:AC))))');
+  sheet.getRange("J2").setFormula('=ARRAYFORMULA(IF(O2:O="", "", TODAY() + H2:H))');
+  sheet.getRange("K2").setFormula('=ARRAYFORMULA(IF(O2:O="", "", V2:V))');
+  sheet.getRange("L2").setFormula('=ARRAYFORMULA(IF(O2:O="", "", IF(J2:J > K2:K, "LATE", "OK")))');
+  
+  // 🟢 Renamed from VALIDATION_CHECK to SUPPLIER_CHECK as discussed
+  sheet.getRange("M2").setFormula('=ARRAYFORMULA(IF(O2:O="", "", IF((E2:E="MISSING_ID") + (E2:E=""), "FALSE", "TRUE")))');
+  
+  sheet.getRange(2, 1, 1, 13).setBackground(YELLOW);
+
+  // Zone B Lookups
+  const f_Price = `=ARRAYFORMULA(IF(O2:O="", "", IFNA(XLOOKUP(W2:W & P2:P, ${CAP}!C:C & ${CAP}!D:D, ${CAP}!F:F), 0)))`;
+  sheet.getRange("Y2").setFormula(f_Price).setBackground(YELLOW);
+
+  const f_Lead = `=ARRAYFORMULA(IF(O2:O="", "", IFNA(XLOOKUP(W2:W & P2:P, ${CAP}!C:C & ${CAP}!D:D, ${CAP}!E:E), 0)))`;
+  sheet.getRange("AA2").setFormula(f_Lead).setBackground(YELLOW);
+
+  const f_MOQ = `=ARRAYFORMULA(IF(O2:O="", "", IFNA(XLOOKUP(W2:W & P2:P, ${CAP}!C:C & ${CAP}!D:D, ${CAP}!G:G), 1)))`;
+  sheet.getRange("AC2").setFormula(f_MOQ).setBackground(YELLOW);
+
+  const refSheet = sheet.getParent().getSheetByName(SOURCING_CONSTANTS.REF_MASTER);
+  if (refSheet) {
+    const rule = SpreadsheetApp.newDataValidation().requireValueInRange(refSheet.getRange("B2:B")).setAllowInvalid(true).build();
+    sheet.getRange(2, 23, sheet.getMaxRows()-1, 1).setDataValidation(rule);
+  }
+}

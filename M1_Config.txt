@@ -1,0 +1,24 @@
+/**
+ * ⚙️ M1 LOCAL CONFIGURATION (Manifest)
+ * Defines the Input Sheets for Module 1.
+ * * STRATEGY: 
+ * - Each entry corresponds to ONE Input Table in the Database.
+ * - The SheetBuilder will create Zone A (Clean) and Zone B (Raw) 
+ * using the SAME schema columns.
+ */
+const M1_MANIFEST = {
+  INPUT_SHEETS: [
+    // 1. The Header Input
+    'Production_Order_Draft',
+    
+    // 2. The Line Item Input
+    'BOM_Order_List_Draft',
+    
+    // 3. The New Item Fixer
+    'BOM_Data_Staging'
+  ]
+};
+
+function getLocalManifest() {
+  return M1_MANIFEST;
+}

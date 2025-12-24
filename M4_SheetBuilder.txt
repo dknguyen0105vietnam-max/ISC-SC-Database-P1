@@ -1,0 +1,121 @@
+/**
+ * 🏗️ MODULE 4 SHEET BUILDER
+ * Generates the Stock Count Interface with "Regex Cleaning" formulas.
+ */
+
+const M4_SHEET_CONFIG = {
+  ZONE_A_COLOR: '#b6d7a8', // Green (System)
+  ZONE_B_COLOR: '#9fc5e8', // Blue (User)
+  ZONE_C_COLOR: '#ffe599', // Yellow (Vault)
+  DIVIDER_COLOR: '#000000', // Black (Pillar)
+};
+
+const M4_SheetBuilder = {
+
+  buildStockCountSheet: function() {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheetName = 'Stock_Count_Upload';
+    
+    // 1. Reset Sheet
+    let sheet = ss.getSheetByName(sheetName);
+    if (sheet) ss.deleteSheet(sheet);
+    sheet = ss.insertSheet(sheetName);
+    sheet.setTabColor('#f4cccc'); // Light Red tab for M4
+
+    // 2. Define Columns
+    // Zone A: System (Hidden Targets)
+    const headersA = [
+      'UPLOAD_ID', 'UPLOAD_BATCH_ID', 'WAREHOUSE_ID', 
+      'RAW_BOM_UPDATE', 'BOM_VIETNAMESE_DESCRIPTION', 
+      'INPUT_UNIT_CODE', 'RAW_QTY', 'UPDATED_BY','SNAPSHOT_DATE'
+    ];
+
+    // Zone B: User Input (Matches your U8 Export)
+    const headersB = [
+      'WAREHOUSE_ID', 'RAW_BOM_UPDATE', 'BOM_VIETNAMESE_DESCRIPTION', 'RAW_INPUT_UNIT_CODE', 'RAW_QTY'
+    ];
+
+    // Zone C: Passive Reference (Optional now, but good to keep structure)
+    const headersC = ['SYS_CHECK'];
+
+    let col = 1;
+    const maxRows = 2000; 
+
+    // --- BUILD ZONE A (Green) ---
+    sheet.getRange(1, col, 1, headersA.length)
+         .setValues([headersA])
+         .setBackground(M4_SHEET_CONFIG.ZONE_A_COLOR)
+         .setFontWeight('bold')
+         .setHorizontalAlignment('center');
+    
+    // CAPTURE INDICES FOR FORMULAS
+    const col_Unit_A = 6; // F: INPUT_UNIT_CODE
+    const col_Qty_A  = 7; // G: RAW_QTY
+    const col_Bom_A  = 4; // D: RAW_BOM_UPDATE
+    
+    col += headersA.length;
+
+    // --- DIVIDER 1 (RAW_START) ---
+    sheet.getRange(1, col, sheet.getMaxRows(), 1).setBackground(M4_SHEET_CONFIG.DIVIDER_COLOR).setValue("RAW_START").setFontColor('white').setHorizontalAlignment('center');
+    sheet.setColumnWidth(col, 30);
+    col++;
+
+    // --- BUILD ZONE B (Blue) ---
+    const startColB = col;
+    sheet.getRange(1, col, 1, headersB.length)
+         .setValues([headersB])
+         .setBackground(M4_SHEET_CONFIG.ZONE_B_COLOR)
+         .setFontWeight('bold')
+         .setHorizontalAlignment('center');
+
+    // MAPPING: 
+    // Col 10 (J) = WAREHOUSE
+    // Col 11 (K) = BOM
+    // Col 12 (L) = DESC
+    // Col 13 (M) = RAW_INPUT_UNIT_CODE
+    // Col 14 (N) = RAW_QTY
+    
+    const rangeUnitB = "M2:M"; // Hardcoded based on column count logic
+    const rangeQtyB = "N2:N";
+    const rangeBomB = "K2:K";
+
+    col += headersB.length;
+
+    // --- DIVIDER 2 (RAW_END) ---
+    sheet.getRange(1, col, sheet.getMaxRows(), 1).setBackground(M4_SHEET_CONFIG.DIVIDER_COLOR).setValue("RAW_END").setFontColor('white').setHorizontalAlignment('center');
+    sheet.setColumnWidth(col, 30);
+    col++;
+
+    // --- BUILD ZONE C (Yellow) ---
+    sheet.getRange(1, col, 1, headersC.length).setValues([headersC]).setBackground(M4_SHEET_CONFIG.ZONE_C_COLOR).setFontStyle('italic');
+
+    // 3. INJECT ZONE A FORMULAS 🧠
+    // We clear the data range first to ensure formulas propagate
+    sheet.getRange(2, 1, maxRows, headersA.length).clearContent();
+
+    // A. The Regex Unit Cleaner (Your Logic) - In Column F (Row 2)
+    const formulaUnit = `=ARRAYFORMULA(IF(${rangeUnitB}="", "", 
+      IFS(
+        REGEXMATCH(${rangeUnitB}, "(?i)Gross"), "Gross",
+        REGEXMATCH(${rangeUnitB}, "(?i)Kg"), "Kg",
+        REGEXMATCH(${rangeUnitB}, "(?i)cuộn|roll"), "Cuộn",
+        REGEXMATCH(${rangeUnitB}, "(?i)lít"), "Lít",
+        REGEXMATCH(${rangeUnitB}, "(?i)đôi"), "Đôi",
+        REGEXMATCH(${rangeUnitB}, "(?i)quyển|cuốn"), "Quyển",
+        REGEXMATCH(${rangeUnitB}, "(?i)túi"), "Túi",
+        REGEXMATCH(${rangeUnitB}, "(?i)cục|viên"), "Viên",
+        REGEXMATCH(${rangeUnitB}, "(?i)cái|chiếc|miếng|thanh"), "Chiếc",
+        TRUE, TRIM(REGEXREPLACE(${rangeUnitB}, "[\\p{Han}\\d]", ""))
+      )
+    ))`;
+    sheet.getRange(2, col_Unit_A).setFormula(formulaUnit);
+
+    // B. The Simple Mappers (BOM, Qty)
+    sheet.getRange(2, col_Bom_A).setFormula(`=ARRAYFORMULA(IF(${rangeBomB}="","",TRIM(${rangeBomB})))`);
+    sheet.getRange(2, col_Qty_A).setFormula(`=ARRAYFORMULA(IF(${rangeQtyB}="","",${rangeQtyB}))`);
+
+    // 4. Final Cleanup
+    sheet.setFrozenRows(1);
+    Logger.log("✅ Stock_Count_Upload sheet built with Regex Cleaner.");
+  }
+};

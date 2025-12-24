@@ -1,0 +1,240 @@
+erDiagram
+    direction LR
+    %% =========================================================
+    %% STYLING DEFINITIONS
+    %% =========================================================
+    classDef master fill:#ecf9ff,stroke:#51abff,stroke-width:2px
+    classDef staging fill:#f8fff1,stroke:#7dd253,stroke-width:2px
+    classDef document fill:#faf3ff,stroke:#9562dc,stroke-width:2px
+    classDef event fill:#fffcec,stroke:#fbc14e,stroke-width:2px
+    classDef view fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,stroke-dasharray:5
+    classDef input fill:#ffffff,stroke:#9562dc,stroke-width:2px,stroke-dasharray: 3
+
+    %% =========================================================
+    %% 📘 LAYER 1: MASTER DATA (Blue)
+    %% =========================================================
+    BOM_Data {
+        string BOM_UPDATE PK "The stable, official material ID"
+        string BOM FK "The Generic Code (Family Parent)"
+        string PIC "Data Steward"
+        string MAIN_GROUP
+        string SUB_GROUP
+        string BOM_DESCRIPTION
+        string BOM_VIETNAMESE_DESCRIPTION
+        string BOM_UNIT "UOM (e.g. kg, meter)"
+        string BOM_STATUS
+        
+        %% Audit & History (Strictly following your list)
+        string UPDATED_BY "Last System User"
+        timestamp UPDATED_AT "Last Modified Timestamp"
+    }
+
+    %% =========================================================
+    %% ⚪ INPUT LAYER (GSheet Source)
+    %% =========================================================
+    Production_Order_Draft {
+        string PRODUCTION_ORDER_ID PK
+        string CUSTOMER
+        string VPO "Internal Business Key"
+        string PO "Customer Reference PO"
+        string SKU_NAME_VERSION
+        string SKU_CODE
+        string SKU_DESCRIPTION
+        string SKU_UNIT
+        
+        %% Dates (Full List)
+        string RECEIVED_VPO_DATE "Date Order Received"
+        string FINISHED_GOODS_ORDER_QTY
+        string REQUEST_FACTORY_FINISHED_DATE
+        string EX_FACTORY_DATE
+        string EXPECTED_TIME_OF_DEPARTURE
+        string WORK_IN_PROCESS_START_DATE "Critical: Used for Demand Date Calc"
+        string PACKAGE_START_DATE "Kitting Date"
+        string FINISHED_DATE
+        
+        %% Quantities & Status
+        %% The Two-FLAG Stategy (Split Batch Support)
+        string DATA_STATE "PENDING_MASTER (Blocked) / PARTIALLY_RELEASED (Split) / RELEASED (Full)"
+        string COMPLETION_QTY "Actual Production Output (PIC will update this number every Monday with Physical Stock Count Event)"
+        string COMPLETION_PERCENT "Calc: COMPLETION_QTY / ORDER_QTY, Factory Progress 0% -> 100%"
+        string COUNTRY
+
+    }
+
+    BOM_Order_List_Draft {
+        string PRODUCTION_ORDER_ID PK
+        string BOM FK "Generic Material Code"
+        
+        %% The Variables (Source of Truth for Recipe)
+        string BOM_CONSUMPTION "Variable: Comes from GSheet"
+        string BOM_TOLERANCE "Variable: Comes from GSheet"
+        
+        %% User Editable Columns (Explicitly Noted)
+        string BOM_UPDATE "User Edit: Specific Version (Defaults to BOM)"
+        string DATE_CODE "User Edit: Manual Entry (NULL default)"
+        string NOTE "User Edit: Manual Entry (NULL default)"
+    }
+
+    %% =========================================================
+    %% 🟢 LAYER 2: STAGING (Green)
+    %% =========================================================
+    BOM_Order_List_Staging {
+        string STAGING_ID PK
+        string PRODUCTION_ORDER_ID FK
+        
+        %% Business Data (Matches Final)
+        string BOM_UPDATE
+        string BOM "For cloning source"
+        float BOM_CONSUMPTION
+        float BOM_TOLERANCE
+        string DATE_CODE
+        string NOTE
+        
+        %% Tech Flags
+        string IS_NEW_ITEM "Flag: True if BOM_UPDATE not in Master"
+        string UPLOAD_BATCH_ID
+        timestamp UPLOADED_AT
+        string VALIDATION_STATUS "PASS / FAIL / PASS_RETROACTIVE"
+        %% Note: 
+        %% - PASS: Promoted immediately upon upload.
+        %% - FAIL: Blocked. Triggered Skeleton creation.
+        %% - PASS_RETROACTIVE: Was FAIL, but resurrected by the Self-Healing Engine.
+        %% -----------------------------
+        string ERROR_MESSAGE
+    }
+
+    %% 🟢 BOM Data Queue (Expanded as requested)
+    BOM_Data_Staging {        
+        %% Identity
+        string BOM_UPDATE PK "The New ID"
+        string BOM "The Parent Family"
+        string PIC
+
+        
+        %% Attributes (Full Clone of Master Columns)
+        string MAIN_GROUP
+        string SUB_GROUP        
+        string BOM_DESCRIPTION
+        string BOM_VIETNAMESE_DESCRIPTION
+        string BOM_UNIT
+        string BOM_STATUS
+        
+        %% Tech Flags
+        string SOURCE "Self-Healing Logic"
+        timestamp INGESTED_AT
+    }
+
+    %% =========================================================
+    %% 🟣 DOCUMENT LAYER (Purple)
+    %% =========================================================
+    Production_Order {
+        string PRODUCTION_ORDER_ID PK
+        string CUSTOMER
+        string VPO "Internal Business Key"
+        string PO "Customer Reference PO"
+        string SKU_NAME_VERSION
+        string SKU_CODE
+        string SKU_DESCRIPTION
+        string SKU_UNIT
+        
+        %% Dates (Full List)
+        date RECEIVED_VPO_DATE "Date Order Received"
+        float FINISHED_GOODS_ORDER_QTY
+        date REQUEST_FACTORY_FINISHED_DATE
+        date EX_FACTORY_DATE
+        date EXPECTED_TIME_OF_DEPARTURE
+        date WORK_IN_PROCESS_START_DATE "Critical: Used for Demand Date Calc"
+        date PACKAGE_START_DATE "Kitting Date"
+        date FINISHED_DATE
+
+        %% Quantities & Status
+        %% The Two-FLAG Stategy (Split Batch Support)
+        string DATA_STATE "PENDING_MASTER (Blocked) / PARTIALLY_RELEASED (Split) / RELEASED (Full)"
+        float COMPLETION_QTY "Actual Production Output (PIC will update this number every Monday with Physical Stock Count Event)"
+        float COMPLETION_PERCENT "Calc: COMPLETION_QTY / ORDER_QTY, Factory Progress 0% -> 100%"
+        string COUNTRY
+
+        %% Logic & Audit
+        string UPDATED_BY "Last System User"
+        timestamp UPDATED_AT
+        
+        %% History
+        timestamp VALID_FROM_TS "SCD2 Start"
+        timestamp VALID_TO_TS "SCD2 End"
+    }
+
+    BOM_Order_List_Final {
+        string BOM_ORDER_LIST_FINAL_ID PK
+        string PRODUCTION_ORDER_ID FK "The Parent Link"
+        string BOM_UPDATE FK "Validated Material ID"
+        
+        %% Recipe
+        float BOM_CONSUMPTION
+        float BOM_TOLERANCE
+        string FULFILLMENT_MODE "Derived Attribute: IF BOM_Data.MAIN_GROUP = 'Bao Bì'
+            THEN 'PRIVATE' ELSE 'PUBLIC"
+
+        string DATE_CODE
+        string NOTE
+        
+        %% Audit
+        string UPDATED_BY "Last System User"
+        timestamp UPDATED_AT
+        timestamp VALID_FROM_TS
+        timestamp VALID_TO_TS
+    }
+
+    %% =========================================================
+    %% 🟡 EVENT LAYER (Yellow)
+    %% =========================================================
+    Material_Demand_VIEW {
+        string DEMAND_ID PK "UUID (Generated on Fly)"
+        string PRODUCTION_ORDER_ID FK
+        string BOM_ORDER_LIST_FINAL_ID FK
+        string BOM_UPDATE FK
+        string FULFILLMENT_MODE "Inherited (1:1) from BOM_Order_List_Final"
+        
+        %% Denormalized Context
+        string VPO
+        string SKU_CODE
+        
+        %% Sorting Keys (Logic for M2)
+        date REQUESTED_DELIVERY_DATE "Primary Sort: WIP_START - 7 Days"
+        date RECEIVED_VPO_DATE "Secondary Sort: FIFO tie-breaker"
+        
+        %% Quantities
+        float MATERIAL_DEMANDED "FINISHED_GOODS_ORDER_QTY * BOM_CONSUMPTION * (1+BOM_TOLERANCE)"
+        timestamp CALCULATED_AT "Material_Demand Created time"
+    }
+
+    %% =========================================================
+    %% RELATIONSHIPS
+    %% =========================================================
+    class BOM_Data master
+    class BOM_Data_Staging,BOM_Order_List_Staging staging
+    class Production_Order,BOM_Order_List_Final document
+    class Material_Demand event
+    class BOM_Order_List_Draft, Production_Order_Draft input
+    class Material_Demand_VIEW view
+
+    %% Draft Header owns Draft Lines
+    Production_Order_Draft ||--|{ BOM_Order_List_Draft : "contains (1:N)"
+    
+    %% Draft Header promotes to Final Header
+    Production_Order_Draft }|..|| Production_Order : "promotes_to (1:1)"
+    
+    %% FIX 1: Visual 1:1 Symbol (||..||) to match the Label
+    BOM_Order_List_Draft ||..|| BOM_Order_List_Staging : "uploads_to (1:1)"
+    
+    %% FIX 2: THE SPLIT BATCH GATE REPRESENTATION
+    %% We use a dashed line with the 'FAIL' condition to represent the Logic Gate path
+    BOM_Order_List_Staging }|..|| BOM_Data_Staging : "FAIL: triggers_skeleton (N:1)"
+    
+    %% FIX 3: THE PASS PATH
+    BOM_Order_List_Staging ||--|| BOM_Order_List_Final : "PASS: promotes_valid (1:1)"
+    
+    BOM_Data_Staging }|--|| BOM_Data : "updates_master (1:1)"
+    Production_Order ||--|{ BOM_Order_List_Final : "owns_details (1:N)"
+    BOM_Order_List_Final ||..|{ Material_Demand_VIEW : "calculates_into (Live View)"
+    Production_Order ||..|{ Material_Demand_VIEW : "drives_demand (Live View)"
+    BOM_Data ||--o{ BOM_Order_List_Final : "defines_logic_for (1:N)"

@@ -1,0 +1,1034 @@
+/**
+ * 🏦 SQL VAULT
+ * Stores Complex Business Logic (Views & Stored Procedures).
+ * [cite_start]source: ISC Technical Implementation Guide v1.0 [cite: 318-333]
+ */
+const SQL_VAULT = {
+  
+  // =========================================================
+  // M2: THE BRAIN (Virtual Views)
+  // =========================================================
+  Unified_Supply_Stack_VIEW: `
+      CREATE OR REPLACE VIEW \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Unified_Supply_Stack_VIEW\` AS
+      
+      /* PART A: STOCK (The Monday Snapshot) */
+      SELECT 
+        'STOCK' AS SOURCE_TYPE,
+        STOCK_ID AS UNIFIED_ID,
+        BOM_UPDATE,
+        INVENTORY_QTY AS QTY_AVAILABLE,
+        /* STRICT DATE: Already Date in Stock_Data */
+        SNAPSHOT_DATE AS SUPPLY_DATE, 
+        UPDATED_AT
+      FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Stock_Data\`
+      WHERE FULFILLMENT_MODE = 'PUBLIC'
+        AND INVENTORY_QTY > 0
+      
+      UNION ALL
+      
+      /* PART B: POs (The In-Transit Pipeline) */
+      SELECT
+        'PO' AS SOURCE_TYPE,
+        PO_LINE_ID AS UNIFIED_ID,
+        BOM_UPDATE,
+        ORDER_QTY AS QTY_AVAILABLE,
+        
+        /* STRICT DATE: All columns are natively DATE now */
+        COALESCE(CURRENT_ETA, AGREED_DELIVERY_DATE, REQUESTED_DELIVERY_DATE) AS SUPPLY_DATE,
+        
+        LAST_UPDATED_AT AS UPDATED_AT
+      FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.PO_Line_Tracking\`
+      WHERE IS_ACTIVE = TRUE 
+        AND STATUS IN ('ISSUED', 'CONFIRMED')
+        AND FULFILLMENT_MODE = 'PUBLIC'
+  `,
+  
+  Matching_Engine_VIEW: `
+      CREATE OR REPLACE VIEW \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Matching_Engine_VIEW\` AS
+      WITH Supply_Ranges AS (
+          SELECT 
+            -- 🛡️ SAFETY: Sanitize IDs to prevent CSV "invisible character" mismatches
+            TRIM(REPLACE(BOM_UPDATE, '\\r', '')) AS BOM_UPDATE, 
+            UNIFIED_ID AS SUPPLY_SOURCE_ID, 
+            QTY_AVAILABLE,
+            -- FIFO Logic: Calculate running total of Supply
+            SUM(QTY_AVAILABLE) OVER (PARTITION BY TRIM(REPLACE(BOM_UPDATE, '\\r', '')) ORDER BY SUPPLY_DATE ASC, UNIFIED_ID ASC) AS Range_End,
+            SUM(QTY_AVAILABLE) OVER (PARTITION BY TRIM(REPLACE(BOM_UPDATE, '\\r', '')) ORDER BY SUPPLY_DATE ASC, UNIFIED_ID ASC) - QTY_AVAILABLE AS Range_Start
+          FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Unified_Supply_Stack_VIEW\`
+          WHERE QTY_AVAILABLE > 0 
+        ),
+        Demand_Ranges AS (
+          SELECT 
+            TRIM(REPLACE(BOM_UPDATE, '\\r', '')) AS BOM_UPDATE, 
+            DEMAND_ID, 
+            MATERIAL_DEMANDED,
+            -- FIFO Logic: Calculate running total of Demand
+            SUM(MATERIAL_DEMANDED) OVER (PARTITION BY TRIM(REPLACE(BOM_UPDATE, '\\r', '')) ORDER BY REQUESTED_DELIVERY_DATE ASC, DEMAND_ID ASC) AS Range_End,
+            SUM(MATERIAL_DEMANDED) OVER (PARTITION BY TRIM(REPLACE(BOM_UPDATE, '\\r', '')) ORDER BY REQUESTED_DELIVERY_DATE ASC, DEMAND_ID ASC) - MATERIAL_DEMANDED AS Range_Start
+          
+          -- 🟢 CRITICAL FIX: Read from the Frozen Snapshot, NOT the Live View
+          FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Material_Demand_SNAPSHOT\`
+          
+          WHERE FULFILLMENT_MODE = 'PUBLIC' 
+        )
+      SELECT 
+        D.DEMAND_ID, 
+        S.SUPPLY_SOURCE_ID,
+        D.BOM_UPDATE, 
+        -- Intersection Logic: Calculate how much Supply overlaps with Demand
+        GREATEST(0, LEAST(S.Range_End, D.Range_End) - GREATEST(S.Range_Start, D.Range_Start)) AS ALLOCATED_QTY
+      FROM Demand_Ranges D
+      JOIN Supply_Ranges S
+        ON D.BOM_UPDATE = S.BOM_UPDATE
+        AND S.Range_Start < D.Range_End
+        AND S.Range_End > D.Range_Start;
+  `,
+
+
+  // =========================================================
+  // 📘 M1: PLANNING LOGIC (The Split Batch Gate)
+  // =========================================================
+  SP_SPLIT_BATCH_GATE: `
+      CREATE OR REPLACE PROCEDURE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.SP_SPLIT_BATCH_GATE\`(execution_user STRING)
+      BEGIN
+        -------------------------------------------------------------------------
+        -- BLOCK A: HEADER VERSIONING (SCD Type 2)
+        -------------------------------------------------------------------------
+        IF EXISTS (SELECT 1 FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Production_Order_Draft\`) THEN
+          
+          -- 1. Expire Old Active Headers
+          UPDATE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Production_Order\`
+          SET 
+            VALID_TO_TS = CURRENT_TIMESTAMP(),
+            UPDATED_BY = execution_user,
+            UPDATED_AT = CURRENT_TIMESTAMP()
+          WHERE VALID_TO_TS IS NULL
+            AND PRODUCTION_ORDER_ID IN (SELECT DISTINCT PRODUCTION_ORDER_ID FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Production_Order_Draft\`);
+
+          -- 2. Insert New Active Headers
+          INSERT INTO \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Production_Order\`
+          (
+            PRODUCTION_ORDER_ID, CUSTOMER, VPO, PO, 
+            SKU_NAME_VERSION, SKU_CODE, SKU_DESCRIPTION, SKU_UNIT, 
+            RECEIVED_VPO_DATE, 
+            FINISHED_GOODS_ORDER_QTY,
+            REQUEST_FACTORY_FINISHED_DATE, FINISHED_DATE, EX_FACTORY_DATE, 
+            EXPECTED_TIME_OF_DEPARTURE, WORK_IN_PROCESS_START_DATE, PACKAGE_START_DATE, 
+            COMPLETION_QTY, COMPLETION_PERCENT, COUNTRY,
+            DATA_STATE, UPDATED_BY, UPDATED_AT, VALID_FROM_TS, VALID_TO_TS
+          )
+          SELECT 
+            D.PRODUCTION_ORDER_ID, D.CUSTOMER, D.VPO, D.PO, 
+            D.SKU_NAME_VERSION, D.SKU_CODE, D.SKU_DESCRIPTION, D.SKU_UNIT, 
+            -- Date Parsing
+            COALESCE(SAFE_CAST(LEFT(D.RECEIVED_VPO_DATE, 10) AS DATE), SAFE.PARSE_DATE('%d-%b-%Y', D.RECEIVED_VPO_DATE), SAFE.PARSE_DATE('%d/%m/%Y', D.RECEIVED_VPO_DATE), SAFE.PARSE_DATE('%Y-%m-%d', D.RECEIVED_VPO_DATE), SAFE_CAST(D.RECEIVED_VPO_DATE AS DATE)),
+            SAFE_CAST(REPLACE(CAST(D.FINISHED_GOODS_ORDER_QTY AS STRING), ',', '') AS FLOAT64),
+            COALESCE(SAFE_CAST(LEFT(D.REQUEST_FACTORY_FINISHED_DATE, 10) AS DATE), SAFE.PARSE_DATE('%d-%b-%Y', D.REQUEST_FACTORY_FINISHED_DATE), SAFE.PARSE_DATE('%d/%m/%Y', D.REQUEST_FACTORY_FINISHED_DATE), SAFE.PARSE_DATE('%Y-%m-%d', D.REQUEST_FACTORY_FINISHED_DATE), SAFE_CAST(D.REQUEST_FACTORY_FINISHED_DATE AS DATE)),
+            COALESCE(SAFE_CAST(LEFT(D.FINISHED_DATE, 10) AS DATE), SAFE.PARSE_DATE('%d-%b-%Y', D.FINISHED_DATE), SAFE.PARSE_DATE('%d/%m/%Y', D.FINISHED_DATE), SAFE.PARSE_DATE('%Y-%m-%d', D.FINISHED_DATE), SAFE_CAST(D.FINISHED_DATE AS DATE)),
+            COALESCE(SAFE_CAST(LEFT(D.EX_FACTORY_DATE, 10) AS DATE), SAFE.PARSE_DATE('%d-%b-%Y', D.EX_FACTORY_DATE), SAFE.PARSE_DATE('%d/%m/%Y', D.EX_FACTORY_DATE), SAFE.PARSE_DATE('%Y-%m-%d', D.EX_FACTORY_DATE), SAFE_CAST(D.EX_FACTORY_DATE AS DATE)),
+            COALESCE(SAFE_CAST(LEFT(D.EXPECTED_TIME_OF_DEPARTURE, 10) AS DATE), SAFE.PARSE_DATE('%d-%b-%Y', D.EXPECTED_TIME_OF_DEPARTURE), SAFE.PARSE_DATE('%d/%m/%Y', D.EXPECTED_TIME_OF_DEPARTURE), SAFE.PARSE_DATE('%Y-%m-%d', D.EXPECTED_TIME_OF_DEPARTURE), SAFE_CAST(D.EXPECTED_TIME_OF_DEPARTURE AS DATE)),
+            COALESCE(SAFE_CAST(LEFT(D.WORK_IN_PROCESS_START_DATE, 10) AS DATE), SAFE.PARSE_DATE('%d-%b-%Y', D.WORK_IN_PROCESS_START_DATE), SAFE.PARSE_DATE('%d/%m/%Y', D.WORK_IN_PROCESS_START_DATE), SAFE.PARSE_DATE('%Y-%m-%d', D.WORK_IN_PROCESS_START_DATE), SAFE_CAST(D.WORK_IN_PROCESS_START_DATE AS DATE)),
+            COALESCE(SAFE_CAST(LEFT(D.PACKAGE_START_DATE, 10) AS DATE), SAFE.PARSE_DATE('%d-%b-%Y', D.PACKAGE_START_DATE), SAFE.PARSE_DATE('%d/%m/%Y', D.PACKAGE_START_DATE), SAFE.PARSE_DATE('%Y-%m-%d', D.PACKAGE_START_DATE), SAFE_CAST(D.PACKAGE_START_DATE AS DATE)),
+            SAFE_CAST(REPLACE(CAST(D.COMPLETION_QTY AS STRING), ',', '') AS FLOAT64),
+            SAFE_CAST(REPLACE(REPLACE(CAST(D.COMPLETION_PERCENT AS STRING), ',', ''), '%', '') AS FLOAT64),
+            D.COUNTRY,
+            'PROCESSING', 
+            execution_user, 
+            CURRENT_TIMESTAMP(), 
+            CURRENT_TIMESTAMP(), -- VALID_FROM
+            NULL                 -- VALID_TO
+          FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Production_Order_Draft\` D;
+        END IF;
+
+        -------------------------------------------------------------------------
+        -- BLOCK B: LINE VERSIONING (SCD Type 2) - FIXED LOGIC
+        -------------------------------------------------------------------------
+        IF EXISTS (SELECT 1 FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Draft\`) THEN
+          
+          -- 🟢 1. Capture the "Current Batch" of IDs
+          -- We use REGEXP_REPLACE to ensure we catch even messy IDs
+          CREATE TEMP TABLE Current_Batch_IDs AS
+          SELECT DISTINCT 
+            REGEXP_REPLACE(PRODUCTION_ORDER_ID, r'[^a-zA-Z0-9-._]', '') AS CLEAN_ID,
+            PRODUCTION_ORDER_ID AS RAW_ID
+          FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Draft\`;
+
+          -- 2. Insert into Staging (With Cleaning)
+          INSERT INTO \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Staging\`
+          (STAGING_ID, PRODUCTION_ORDER_ID, BOM, BOM_UPDATE, BOM_CONSUMPTION, BOM_TOLERANCE, DATE_CODE, NOTE, VALIDATION_STATUS, UPLOADED_AT)
+          SELECT 
+            GENERATE_UUID(), 
+            REGEXP_REPLACE(PRODUCTION_ORDER_ID, r'[^a-zA-Z0-9-._]', ''), -- Ensure stored ID is clean
+            TRIM(BOM), 
+            TRIM(BOM_UPDATE), 
+            SAFE_CAST(BOM_CONSUMPTION AS FLOAT64), 
+            SAFE_CAST(BOM_TOLERANCE AS FLOAT64), 
+            DATE_CODE, 
+            NOTE, 
+            'PENDING', 
+            CURRENT_TIMESTAMP()
+          FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Draft\`;
+
+          -- 3. Validation Logic
+          UPDATE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Staging\` S
+          SET VALIDATION_STATUS = CASE WHEN EXISTS (SELECT 1 FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Data\` M WHERE M.BOM_UPDATE = S.BOM_UPDATE) THEN 'PASS' ELSE 'FAIL' END
+          WHERE VALIDATION_STATUS = 'PENDING';
+
+          -- 🟢 4. Expire Old Active Lines (Using Temp Table)
+          -- This guarantees we only kill the orders we are currently touching
+          UPDATE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Final\`
+          SET 
+            VALID_TO_TS = CURRENT_TIMESTAMP(),
+            UPDATED_BY = execution_user,
+            UPDATED_AT = CURRENT_TIMESTAMP()
+          WHERE VALID_TO_TS IS NULL
+            AND PRODUCTION_ORDER_ID IN (SELECT CLEAN_ID FROM Current_Batch_IDs);
+
+          -- 🟢 5. Promote New Valid Lines (Using Temp Table)
+          -- This guarantees we don't re-insert history
+          INSERT INTO \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Final\`
+          (BOM_ORDER_LIST_FINAL_ID, PRODUCTION_ORDER_ID, BOM_UPDATE, BOM_CONSUMPTION, BOM_TOLERANCE, FULFILLMENT_MODE, DATE_CODE, NOTE, UPDATED_BY, UPDATED_AT, VALID_FROM_TS, VALID_TO_TS)
+          SELECT 
+            GENERATE_UUID(), S.PRODUCTION_ORDER_ID, S.BOM_UPDATE, S.BOM_CONSUMPTION, S.BOM_TOLERANCE, 
+            CASE 
+                WHEN EXISTS (
+                    SELECT 1 FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Data\` M 
+                    WHERE M.BOM_UPDATE = S.BOM_UPDATE 
+                    AND LOWER(TRIM(M.MAIN_GROUP)) = 'bao bì'
+                ) THEN 'PRIVATE' 
+                ELSE 'PUBLIC' 
+            END, 
+            S.DATE_CODE, S.NOTE, 
+            execution_user, 
+            CURRENT_TIMESTAMP(), 
+            CURRENT_TIMESTAMP(), 
+            NULL                 
+          FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Staging\` S
+          WHERE S.VALIDATION_STATUS = 'PASS' 
+            -- Critical Filter: Only insert rows belonging to the current batch IDs
+            AND S.PRODUCTION_ORDER_ID IN (SELECT CLEAN_ID FROM Current_Batch_IDs)
+            -- Critical Filter: Only insert rows created in the last 5 minutes (Safety net)
+            AND S.UPLOADED_AT > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 5 MINUTE);
+
+          -- 6. Create Skeletons
+          INSERT INTO \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Data_Staging\`
+          (BOM_UPDATE, BOM, SOURCE, INGESTED_AT, BOM_STATUS)
+          SELECT DISTINCT S.BOM_UPDATE, S.BOM, 'AUTO_SKELETON', CURRENT_TIMESTAMP(), 'PENDING_DEFINITION'
+          FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Staging\` S
+          WHERE S.VALIDATION_STATUS = 'FAIL'
+            AND NOT EXISTS (SELECT 1 FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Data\` M WHERE M.BOM_UPDATE = S.BOM_UPDATE)
+            AND NOT EXISTS (SELECT 1 FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Data_Staging\` SK WHERE SK.BOM_UPDATE = S.BOM_UPDATE);
+        END IF;
+
+        -------------------------------------------------------------------------
+        -- BLOCK C: STATUS RE-EVALUATION
+        -------------------------------------------------------------------------
+        UPDATE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Production_Order\` Target
+        SET 
+            DATA_STATE = Source.Calculated_State,
+            UPDATED_AT = CURRENT_TIMESTAMP(),
+            UPDATED_BY = execution_user
+        FROM (
+            SELECT 
+                Touched.PRODUCTION_ORDER_ID,
+                CASE 
+                    WHEN COUNT(True_Failures.BOM_UPDATE) > 0 THEN 'PARTIALLY_RELEASED'
+                    ELSE 'RELEASED'
+                END AS Calculated_State
+            FROM (
+                SELECT DISTINCT PRODUCTION_ORDER_ID FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Draft\`
+                UNION DISTINCT 
+                SELECT DISTINCT PRODUCTION_ORDER_ID FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Production_Order_Draft\`
+            ) Touched
+            LEFT JOIN (
+                SELECT S.PRODUCTION_ORDER_ID, S.BOM_UPDATE
+                FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Staging\` S
+                LEFT JOIN \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Final\` F
+                  ON S.PRODUCTION_ORDER_ID = F.PRODUCTION_ORDER_ID
+                  AND S.BOM_UPDATE = F.BOM_UPDATE
+                  AND F.VALID_TO_TS IS NULL 
+                WHERE S.VALIDATION_STATUS = 'FAIL'
+                  AND F.BOM_UPDATE IS NULL
+            ) True_Failures
+            ON Touched.PRODUCTION_ORDER_ID = True_Failures.PRODUCTION_ORDER_ID
+            GROUP BY Touched.PRODUCTION_ORDER_ID
+        ) Source
+        WHERE Target.PRODUCTION_ORDER_ID = Source.PRODUCTION_ORDER_ID
+          AND Target.VALID_TO_TS IS NULL;
+
+        -------------------------------------------------------------------------
+        -- BLOCK D: CLEANUP
+        -------------------------------------------------------------------------
+        TRUNCATE TABLE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Production_Order_Draft\`;
+        TRUNCATE TABLE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Draft\`;
+      END;
+  `,
+
+// =========================================================
+  // 🔭 M1: DATA STEWARD VIEWS (The Fetch Feeds)
+  // =========================================================
+  View_Skeleton_Feed: `
+      CREATE OR REPLACE VIEW \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.View_Skeleton_Feed\` AS
+      WITH Family_Template AS (
+        -- 1. Find a "Cousin" item to copy attributes from.
+        -- We use ANY_VALUE to pick one representative from the family (e.g. SCREW-01 for SCREW-02)
+        SELECT 
+          BOM, 
+          ANY_VALUE(PIC) AS Suggested_PIC,
+          ANY_VALUE(MAIN_GROUP) AS Suggested_MAIN_GROUP,
+          ANY_VALUE(SUB_GROUP) AS Suggested_SUB_GROUP,
+          ANY_VALUE(BOM_UNIT) AS Suggested_BOM_UNIT
+        FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Data\`
+        GROUP BY BOM
+      )
+      SELECT 
+        -- Identity (The Keys)
+        S.BOM_UPDATE,
+        S.BOM,
+        
+        -- Smart Auto-Fill (Logic: If Staging is null, borrow from Template)
+        COALESCE(S.PIC, T.Suggested_PIC) AS PIC,
+        COALESCE(S.MAIN_GROUP, T.Suggested_MAIN_GROUP) AS MAIN_GROUP,
+        COALESCE(S.SUB_GROUP, T.Suggested_SUB_GROUP) AS SUB_GROUP,
+        COALESCE(S.BOM_UNIT, T.Suggested_BOM_UNIT) AS BOM_UNIT,
+        
+        -- Metadata (INGESTED_AT is intentionally removed to prevent timezone confusion in GSheet)
+        S.SOURCE,
+        S.BOM_DESCRIPTION,
+        S.BOM_VIETNAMESE_DESCRIPTION
+        
+      FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Data_Staging\` S
+      LEFT JOIN Family_Template T
+        ON S.BOM = T.BOM
+      WHERE S.SOURCE = 'AUTO_SKELETON'
+      -- Order by oldest first so we fix the backlog (FIFO)
+      ORDER BY S.INGESTED_AT ASC
+  `,
+
+  // [EXISTING CODE] ...
+
+  SP_M1_MASTER_MERGE: `
+      CREATE OR REPLACE PROCEDURE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.SP_M1_MASTER_MERGE\`(execution_user STRING)
+      BEGIN
+        -- ========================================================================================
+        -- PART 1: HEAL THE MASTER DATA (SCD1 - Update In Place)
+        -- ========================================================================================
+        MERGE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Data\` T
+        USING (
+          SELECT * EXCEPT(rn)
+          FROM (
+            SELECT *,
+              ROW_NUMBER() OVER (
+                PARTITION BY BOM_UPDATE
+                ORDER BY 
+                  CASE WHEN BOM_DESCRIPTION IS NOT NULL AND BOM_DESCRIPTION != '' THEN 1 ELSE 2 END ASC,
+                  INGESTED_AT ASC 
+              ) as rn
+            FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Data_Staging\`
+          )
+          WHERE rn = 1
+        ) S
+        ON T.BOM_UPDATE = S.BOM_UPDATE
+        
+        WHEN MATCHED THEN
+          UPDATE SET
+            T.BOM = S.BOM,
+            T.PIC = S.PIC,
+            T.MAIN_GROUP = S.MAIN_GROUP,
+            T.SUB_GROUP = S.SUB_GROUP,
+            T.BOM_DESCRIPTION = S.BOM_DESCRIPTION,
+            T.BOM_VIETNAMESE_DESCRIPTION = S.BOM_VIETNAMESE_DESCRIPTION,
+            T.BOM_UNIT = S.BOM_UNIT,
+            T.BOM_STATUS = 'ACTIVE',
+            T.UPDATED_BY = execution_user,
+            T.UPDATED_AT = CURRENT_TIMESTAMP()
+            
+        WHEN NOT MATCHED THEN
+          INSERT (
+            BOM_UPDATE, BOM, PIC, MAIN_GROUP, SUB_GROUP, 
+            BOM_DESCRIPTION, BOM_VIETNAMESE_DESCRIPTION, BOM_UNIT, BOM_STATUS,
+            UPDATED_BY, UPDATED_AT
+            -- REMOVED: VALID_FROM_TS, VALID_TO_TS
+          )
+          VALUES (
+            S.BOM_UPDATE, S.BOM, S.PIC, S.MAIN_GROUP, S.SUB_GROUP, 
+            S.BOM_DESCRIPTION, S.BOM_VIETNAMESE_DESCRIPTION, S.BOM_UNIT, 'ACTIVE',
+            execution_user, 
+            CURRENT_TIMESTAMP()
+          );
+
+        -- ========================================================================================
+        -- PART 2: RESURRECT THE DEAD ORDERS (The Reactive Fix)
+        -- ========================================================================================
+        
+        -- A. Find Staging Rows that failed before but are VALID now
+        CREATE TEMP TABLE Resurrected_Items AS
+        SELECT *
+        FROM (
+            SELECT 
+                S.STAGING_ID, 
+                S.PRODUCTION_ORDER_ID, 
+                S.BOM_UPDATE,
+                S.BOM_CONSUMPTION,
+                S.BOM_TOLERANCE,
+                S.DATE_CODE,
+                S.NOTE
+            FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Staging\` S
+            WHERE S.VALIDATION_STATUS = 'FAIL'
+              AND EXISTS (SELECT 1 FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Data\` M WHERE M.BOM_UPDATE = S.BOM_UPDATE)
+              AND NOT EXISTS (
+                SELECT 1 FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Final\` F 
+                WHERE F.PRODUCTION_ORDER_ID = S.PRODUCTION_ORDER_ID AND F.BOM_UPDATE = S.BOM_UPDATE
+              )
+        )
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY PRODUCTION_ORDER_ID, BOM_UPDATE ORDER BY STAGING_ID DESC) = 1;
+
+        -- B. Promote them to Final
+        INSERT INTO \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Final\`
+        (BOM_ORDER_LIST_FINAL_ID, PRODUCTION_ORDER_ID, BOM_UPDATE, BOM_CONSUMPTION, BOM_TOLERANCE, FULFILLMENT_MODE, DATE_CODE, NOTE, UPDATED_BY, UPDATED_AT, VALID_FROM_TS)
+        SELECT 
+            GENERATE_UUID(), 
+            R.PRODUCTION_ORDER_ID, 
+            R.BOM_UPDATE, 
+            R.BOM_CONSUMPTION, 
+            R.BOM_TOLERANCE, 
+            CASE WHEN EXISTS (SELECT 1 FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Data\` M WHERE M.BOM_UPDATE = R.BOM_UPDATE AND M.MAIN_GROUP = 'Bao Bì') THEN 'PRIVATE' ELSE 'PUBLIC' END, 
+            R.DATE_CODE, 
+            R.NOTE, 
+            execution_user, -- 🟢 UPDATED: Captures who fixed the master data
+            CURRENT_TIMESTAMP(), 
+            CURRENT_TIMESTAMP()
+        FROM Resurrected_Items R;
+
+        -- C. Update Staging Status (Audit Trail)
+        UPDATE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Staging\` S
+        SET VALIDATION_STATUS = 'PASS_RETROACTIVE'
+        WHERE STAGING_ID IN (SELECT STAGING_ID FROM Resurrected_Items);
+
+        -- ========================================================================================
+        -- PART 3: FLIP THE HEADER STATUS (De-Correlated Update)
+        -- ========================================================================================
+        
+        UPDATE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Production_Order\` Target
+        SET 
+            DATA_STATE = Source.Calculated_State,
+            UPDATED_AT = CURRENT_TIMESTAMP(),
+            UPDATED_BY = execution_user -- 🟢 UPDATED: Updates the header to show who resolved the blockage
+        FROM (
+            SELECT 
+                Touched.PRODUCTION_ORDER_ID,
+                CASE 
+                    WHEN COUNT(True_Failures.BOM_UPDATE) > 0 THEN 'PARTIALLY_RELEASED'
+                    ELSE 'RELEASED'
+                END AS Calculated_State
+            FROM (
+                SELECT DISTINCT PRODUCTION_ORDER_ID FROM Resurrected_Items
+            ) Touched
+            LEFT JOIN (
+                SELECT S.PRODUCTION_ORDER_ID, S.BOM_UPDATE
+                FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Staging\` S
+                LEFT JOIN \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Final\` F
+                  ON S.PRODUCTION_ORDER_ID = F.PRODUCTION_ORDER_ID
+                  AND S.BOM_UPDATE = F.BOM_UPDATE
+                WHERE S.VALIDATION_STATUS = 'FAIL'
+                  AND F.BOM_UPDATE IS NULL
+            ) True_Failures
+            ON Touched.PRODUCTION_ORDER_ID = True_Failures.PRODUCTION_ORDER_ID
+            GROUP BY Touched.PRODUCTION_ORDER_ID
+        ) Source
+        WHERE Target.PRODUCTION_ORDER_ID = Source.PRODUCTION_ORDER_ID;
+
+        -- ========================================================================================
+        -- PART 4: CLEANUP
+        -- ========================================================================================
+        TRUNCATE TABLE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Data_Staging\`;
+      END;
+  `,
+
+  // SQL_Vault.gs
+
+  // =========================================================
+  // 🔭 M1: Material Demand Snapshot
+  // =========================================================
+  Material_Demand_SNAPSHOT: `
+      CREATE TABLE IF NOT EXISTS \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Material_Demand_SNAPSHOT\`
+      AS SELECT * FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Material_Demand_VIEW\`
+      LIMIT 0;
+  `,
+
+  // =========================================================
+  // 🔭 M1: VIRTUAL DEMAND ENGINE (SCD2 Ready)
+  // =========================================================
+  Material_Demand_VIEW: `
+      CREATE OR REPLACE VIEW \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Material_Demand_VIEW\` AS
+      SELECT
+          GENERATE_UUID() as DEMAND_ID, 
+          P.PRODUCTION_ORDER_ID,
+          L.BOM_ORDER_LIST_FINAL_ID,
+          L.BOM_UPDATE,
+          L.FULFILLMENT_MODE,
+          P.VPO,
+          P.SKU_CODE,
+          P.REQUEST_FACTORY_FINISHED_DATE as REQUESTED_DELIVERY_DATE,
+          P.RECEIVED_VPO_DATE,
+          (P.FINISHED_GOODS_ORDER_QTY * L.BOM_CONSUMPTION) * (1 + L.BOM_TOLERANCE) as MATERIAL_DEMANDED,
+          CURRENT_TIMESTAMP() as CALCULATED_AT
+          
+      FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Production_Order\` P
+      JOIN \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Order_List_Final\` L
+        ON P.PRODUCTION_ORDER_ID = L.PRODUCTION_ORDER_ID
+      
+      -- 🛡️ THE ACTIVE SHIELD (Double Check)
+      WHERE P.VALID_TO_TS IS NULL
+        AND L.VALID_TO_TS IS NULL
+  `,
+
+  // =========================================================
+  // ⚖️ M2: THE FREEZE (Nightly Job)
+  // =========================================================
+  SP_RUN_MATCHING_ENGINE: `
+      CREATE OR REPLACE PROCEDURE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.SP_RUN_MATCHING_ENGINE\`()
+      BEGIN
+          -- ==============================================================================
+          -- STEP 0: FREEZE THE TRUTH (The Snapshot Fix)
+          -- ==============================================================================
+          -- 1. Wipe the old snapshot data
+          TRUNCATE TABLE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Material_Demand_SNAPSHOT\`;
+          
+          -- 2. Insert fresh data. 
+          -- This triggers GENERATE_UUID() exactly ONCE. These IDs are now locked for this run.
+          INSERT INTO \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Material_Demand_SNAPSHOT\`
+          SELECT * FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Material_Demand_VIEW\`;
+
+          -- 1. CLEAN SLATE (Outputs)
+          TRUNCATE TABLE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.PR_Draft\`;
+          TRUNCATE TABLE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Pegging_Allocations\`;
+
+          -- ==============================================================================
+          -- PART A: THE PUBLIC ENGINE (Allocations & Shortages)
+          -- ==============================================================================
+          
+          -- 2. FREEZE ALLOCATIONS
+          INSERT INTO \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Pegging_Allocations\`
+          (ALLOCATION_ID, CALCULATION_BATCH_ID, DEMAND_ID, BOM_UPDATE, SUPPLY_SOURCE_ID, ALLOCATION_TYPE, ALLOCATED_QTY, ALLOCATED_AT)
+          SELECT
+            GENERATE_UUID(),
+            'BATCH_' || FORMAT_DATE('%Y%m%d', CURRENT_DATE()),
+            DEMAND_ID,
+            BOM_UPDATE,
+            SUPPLY_SOURCE_ID,
+            CASE WHEN LENGTH(SUPPLY_SOURCE_ID) > 20 THEN 'HARD_RESERVE' ELSE 'SOFT_LINK' END, 
+            ALLOCATED_QTY,
+            CURRENT_TIMESTAMP()
+          FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Matching_Engine_VIEW\`;
+
+          -- 3. CALCULATE PUBLIC SHORTAGES
+          -- 🟢 UPDATED: Now inserts VPO
+          INSERT INTO \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.PR_Draft\`
+          (DRAFT_PR_ID, DEMAND_ID, VPO, BOM_UPDATE, SHORTAGE_QTY, FULFILLMENT_MODE, REQUEST_TYPE, REQUESTED_DELIVERY_DATE, CREATED_AT)
+          SELECT
+            GENERATE_UUID(),
+            D.DEMAND_ID,
+            D.VPO, -- 🟢 Pass-through from Snapshot
+            D.BOM_UPDATE,
+            ROUND(D.MATERIAL_DEMANDED - COALESCE(SUM(A.ALLOCATED_QTY), 0), 4) AS SHORTAGE,
+            'PUBLIC',
+            'SHORTAGE',
+            D.REQUESTED_DELIVERY_DATE,
+            CURRENT_TIMESTAMP()
+          FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Material_Demand_SNAPSHOT\` D
+          LEFT JOIN \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Pegging_Allocations\` A
+            ON D.DEMAND_ID = A.DEMAND_ID
+          WHERE D.FULFILLMENT_MODE = 'PUBLIC'
+          GROUP BY D.DEMAND_ID, D.VPO, D.BOM_UPDATE, D.MATERIAL_DEMANDED, D.REQUESTED_DELIVERY_DATE
+          HAVING SHORTAGE > 0.0001;
+
+          -- ==============================================================================
+          -- PART B: THE PRIVATE TUNNEL
+          -- ==============================================================================
+          
+          -- 4. DIRECT INSERT FOR PRIVATE MODE
+          -- 🟢 UPDATED: Now inserts VPO
+          INSERT INTO \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.PR_Draft\`
+          (DRAFT_PR_ID, DEMAND_ID, VPO, BOM_UPDATE, SHORTAGE_QTY, FULFILLMENT_MODE, REQUEST_TYPE, REQUESTED_DELIVERY_DATE, CREATED_AT)
+          SELECT
+            GENERATE_UUID(),
+            DEMAND_ID,
+            VPO, -- 🟢 Pass-through
+            BOM_UPDATE,
+            MATERIAL_DEMANDED,
+            'PRIVATE',
+            'PRIVATE_ORDER',
+            REQUESTED_DELIVERY_DATE,
+            CURRENT_TIMESTAMP()
+          FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Material_Demand_SNAPSHOT\`
+          WHERE FULFILLMENT_MODE = 'PRIVATE';
+      END;
+  `,
+
+
+  // =========================================================
+  // 🏢 MODULE 3: PROCUREMENT (Master Data & Sourcing)
+  // naming_convention: SP_{MODULE}_{ACTION}_{ENTITY}
+  // =========================================================
+  SP_M3_MERGE_SUPPLIER_INFO: `
+    CREATE OR REPLACE PROCEDURE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.SP_M3_MERGE_SUPPLIER_INFO\`()
+    BEGIN
+      -- 1. Validation (Smart Gate)
+      -- Check for missing IDs (Should be caught by Sheet Formula, but safe to check here)
+      UPDATE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Supplier_Information_Staging\`
+      SET VALIDATION_STATUS = 'FAIL', ERROR_MESSAGE = 'Missing Supplier ID (Check Formula)'
+      WHERE VALIDATION_STATUS = 'PENDING'
+        AND (SUPPLIER_ID IS NULL OR SUPPLIER_ID = '');
+
+      -- 2. MERGE (SCD Type 1 - Update In Place)
+      MERGE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Supplier_Information\` T
+      USING (
+        SELECT * FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Supplier_Information_Staging\`
+        WHERE VALIDATION_STATUS = 'PENDING'
+      ) S
+      ON T.SUPPLIER_ID = S.SUPPLIER_ID
+      
+      -- CASE A: ID Exists -> UPDATE (Correct the data)
+      WHEN MATCHED THEN
+        UPDATE SET 
+          -- Basic Info
+          T.SUPPLIER_NAME = S.SUPPLIER_NAME,
+          T.SUPPLIER_LOCATION_TYPE = S.SUPPLIER_LOCATION_TYPE, -- 🟢 Added
+          T.ADDRESS = S.ADDRESS,
+          T.TAX_ID = S.TAX_ID,
+          
+          -- Contact Info
+          T.PRIMARY_CONTACT_NAME = S.PRIMARY_CONTACT_NAME,
+          T.PRIMARY_CONTACT_TITLE = S.PRIMARY_CONTACT_TITLE,   -- 🟢 Added
+          T.MOBILE = S.MOBILE,
+          T.LANDPHONE = S.LANDPHONE,                           -- 🟢 Added
+          
+          -- Financial & Contract Info
+          T.PAYMENT_TERMS = S.PAYMENT_TERMS,
+          T.BANK_NAME = S.BANK_NAME,                           -- 🟢 Added
+          T.BANK_ACCOUNT_NUMBER = S.BANK_ACCOUNT_NUMBER,       -- 🟢 Added
+          T.CONTRACT_ID = S.CONTRACT_ID,                       -- 🟢 Added
+          
+          -- Dates (Safe Casting)
+          T.CONTRACT_DATE = SAFE_CAST(S.CONTRACT_DATE AS DATE),                       -- 🟢 Added
+          T.CONTRACT_EXPIRATION_DATE = SAFE_CAST(S.CONTRACT_EXPIRATION_DATE AS DATE), -- 🟢 Added
+          
+          -- Audit
+          T.UPDATED_BY = S.UPDATED_BY,
+          T.UPDATED_AT = CURRENT_TIMESTAMP()
+
+      -- CASE B: New ID -> INSERT (Create new record)
+      WHEN NOT MATCHED THEN
+        INSERT (
+          SUPPLIER_ID, SUPPLIER_NAME, SUPPLIER_LOCATION_TYPE, ADDRESS, TAX_ID, 
+          PRIMARY_CONTACT_NAME, PRIMARY_CONTACT_TITLE, MOBILE, LANDPHONE,
+          PAYMENT_TERMS, BANK_NAME, BANK_ACCOUNT_NUMBER, 
+          CONTRACT_ID, CONTRACT_DATE, CONTRACT_EXPIRATION_DATE,
+          UPDATED_BY, UPDATED_AT, SUPPLIER_STATUS
+        )
+        VALUES (
+          S.SUPPLIER_ID, -- Strictly uses Sheet Hash ID
+          S.SUPPLIER_NAME, S.SUPPLIER_LOCATION_TYPE, S.ADDRESS, S.TAX_ID, 
+          S.PRIMARY_CONTACT_NAME, S.PRIMARY_CONTACT_TITLE, S.MOBILE, S.LANDPHONE,
+          S.PAYMENT_TERMS, S.BANK_NAME, S.BANK_ACCOUNT_NUMBER,
+          S.CONTRACT_ID, SAFE_CAST(S.CONTRACT_DATE AS DATE), SAFE_CAST(S.CONTRACT_EXPIRATION_DATE AS DATE),
+          S.UPDATED_BY, CURRENT_TIMESTAMP(), 'ACTIVE'
+        );
+
+      -- 3. Cleanup
+      DELETE FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Supplier_Information_Staging\`
+      WHERE VALIDATION_STATUS = 'PENDING';
+    END;
+  `,
+
+
+  /**
+   * SP_M3_MERGE_SUPPLIER_CAPACITY
+   * * Purpose: Validates Pricing/Lead Times -> Merges to Master.
+   * * Security: Enforces Referential Integrity (Supplier MUST exist).
+   * * Smart Casting: Cleans currency strings (e.g. "$5.00" -> 5.00).
+   */
+// [FILE: SQL_Vault.gs]
+
+  SP_M3_MERGE_SUPPLIER_CAPACITY: `
+    CREATE OR REPLACE PROCEDURE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.SP_M3_MERGE_SUPPLIER_CAPACITY\`()
+    BEGIN
+      -- =================================================================================
+      -- STEP 0: SELF-CLEANING (The Trash Compactor)
+      -- 🟢 FIX: Used COALESCE to handle NULL IDs (The "Empty Supplier Name" Bug)
+      -- =================================================================================
+      DELETE FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Supplier_Capacity_Staging\` AS Target
+      WHERE Target.VALIDATION_STATUS = 'FAIL'
+        AND EXISTS (
+          SELECT 1 FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Supplier_Capacity_Staging\` AS Incoming
+          WHERE Incoming.VALIDATION_STATUS = 'PENDING'
+            -- "Treat NULLs as equal to each other"
+            AND COALESCE(Incoming.SUPPLIER_ID, 'MISSING') = COALESCE(Target.SUPPLIER_ID, 'MISSING')
+            AND Incoming.BOM_UPDATE = Target.BOM_UPDATE
+        );
+
+      -- =================================================================================
+      -- STEP 1: VALIDATION (The Smart Gate)
+      -- =================================================================================
+      
+      -- Rule A: Check for Orphans (CRITICAL)
+      UPDATE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Supplier_Capacity_Staging\` S
+      SET 
+        VALIDATION_STATUS = 'FAIL',
+        ERROR_MESSAGE = 'Unknown Supplier: Please create the Supplier in Master Data first.'
+      WHERE S.VALIDATION_STATUS = 'PENDING'
+        AND NOT EXISTS (
+          SELECT 1 FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Supplier_Information\` M
+          WHERE M.SUPPLIER_ID = S.SUPPLIER_ID
+        );
+
+      -- =================================================================================
+      -- STEP 2: MERGE (SCD Type 1 - Update In Place)
+      -- =================================================================================
+      MERGE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Supplier_Capacity\` T
+      USING (
+        SELECT 
+           TO_HEX(MD5(CONCAT(SUPPLIER_ID, BOM_UPDATE))) as CALCULATED_CAPACITY_ID,
+           * FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Supplier_Capacity_Staging\`
+        WHERE VALIDATION_STATUS = 'PENDING'
+        QUALIFY ROW_NUMBER() OVER(PARTITION BY SUPPLIER_ID, BOM_UPDATE ORDER BY UPDATED_AT DESC) = 1
+      ) S
+      ON T.SUPPLIER_ID = S.SUPPLIER_ID AND T.BOM_UPDATE = S.BOM_UPDATE
+      
+      -- Update Price/LeadTime (With CLEANING Logic)
+      WHEN MATCHED THEN
+        UPDATE SET 
+          T.UNIT_PRICE = SAFE_CAST(REGEXP_REPLACE(CAST(S.UNIT_PRICE AS STRING), r'[^0-9.]', '') AS FLOAT64),
+          T.LEAD_TIME  = SAFE_CAST(REGEXP_REPLACE(CAST(S.LEAD_TIME AS STRING), r'[^0-9.]', '') AS FLOAT64),
+          T.MOQ        = SAFE_CAST(REGEXP_REPLACE(CAST(S.MOQ AS STRING), r'[^0-9.]', '') AS FLOAT64),
+          T.UPDATED_BY = S.UPDATED_BY,
+          T.UPDATED_AT = CURRENT_TIMESTAMP()
+          
+      -- Insert New (With CLEANING Logic)
+      WHEN NOT MATCHED THEN
+        INSERT (
+          CAPACITY_ID, SUPPLIER_ID, SUPPLIER_NAME, BOM_UPDATE, 
+          UNIT_PRICE, LEAD_TIME, MOQ, 
+          UPDATED_BY, UPDATED_AT
+        )
+        VALUES (
+          S.CALCULATED_CAPACITY_ID, S.SUPPLIER_ID, S.SUPPLIER_NAME, S.BOM_UPDATE,
+          SAFE_CAST(REGEXP_REPLACE(CAST(S.UNIT_PRICE AS STRING), r'[^0-9.]', '') AS FLOAT64),
+          SAFE_CAST(REGEXP_REPLACE(CAST(S.LEAD_TIME AS STRING), r'[^0-9.]', '') AS FLOAT64),
+          SAFE_CAST(REGEXP_REPLACE(CAST(S.MOQ AS STRING), r'[^0-9.]', '') AS FLOAT64),
+          S.UPDATED_BY, CURRENT_TIMESTAMP()
+        );
+
+      -- =================================================================================
+      -- STEP 3: CLEANUP (True Staging)
+      -- =================================================================================
+      DELETE FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Supplier_Capacity_Staging\`
+      WHERE VALIDATION_STATUS = 'PENDING';
+    END;
+  `,
+
+  // =========================================================
+  // 🧑‍💼 M3: SOURCING INTELLIGENCE (The Feed)
+  // =========================================================
+  Sourcing_Feed_VIEW: `
+      CREATE OR REPLACE VIEW \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Sourcing_Feed_VIEW\` AS
+      
+      /* STEP 1 & 2: RANKING & AGGREGATION [UNCHANGED] */
+      WITH Ranked_Capacities AS (
+        SELECT 
+          BOM_UPDATE,
+          SUPPLIER_NAME,
+          UNIT_PRICE,
+          LEAD_TIME,
+          ROW_NUMBER() OVER(PARTITION BY BOM_UPDATE ORDER BY UNIT_PRICE ASC, LEAD_TIME ASC) as price_rank
+        FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Supplier_Capacity\`
+      ),
+      Aggregated_Options AS (
+        SELECT 
+          BOM_UPDATE,
+          MAX(CASE WHEN price_rank = 1 THEN SUPPLIER_NAME END) as BEST_SUPPLIER_NAME,
+          STRING_AGG(
+            FORMAT('%s: $%.2f (%dd)', SUPPLIER_NAME, UNIT_PRICE, CAST(LEAD_TIME AS INT64)), 
+            ' | ' ORDER BY price_rank ASC
+          ) as KNOWN_CAPACITY_OPTIONS
+        FROM Ranked_Capacities
+        GROUP BY BOM_UPDATE
+      )
+
+      /* STEP 3: ASSEMBLE THE FEED */
+      SELECT 
+        P.DRAFT_PR_ID,
+        P.BOM_UPDATE,
+        
+        -- 🟢 NEW: Expose VPO to the Sourcing Module
+        P.VPO, 
+        
+        -- 🟢 NEW: Expose FULFILLMENT_MODE (Required for Logic)
+        P.FULFILLMENT_MODE,
+
+        COALESCE(B.BOM_VIETNAMESE_DESCRIPTION, B.BOM_DESCRIPTION, P.BOM_UPDATE) AS BOM_DESCRIPTION,
+        P.SHORTAGE_QTY,
+        P.REQUESTED_DELIVERY_DATE,
+        
+        COALESCE(C.BEST_SUPPLIER_NAME, '⚠️ NO SOURCE') AS ASSIGNED_SUPPLIER_NAME,
+        COALESCE(C.KNOWN_CAPACITY_OPTIONS, 'No suppliers found in Master Data. Please add capacity.') AS KNOWN_CAPACITY_OPTIONS,
+        
+        COALESCE(B.PIC, 'Unassigned') AS PIC
+
+      FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.PR_Draft\` P
+      LEFT JOIN \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Data\` B 
+        ON P.BOM_UPDATE = B.BOM_UPDATE
+      LEFT JOIN Aggregated_Options C 
+        ON P.BOM_UPDATE = C.BOM_UPDATE
+      
+      ORDER BY P.REQUESTED_DELIVERY_DATE ASC
+  `,
+
+
+  /**
+   * SP_M3_MERGE_PR_DECISIONS
+   * Purpose: Promotes Sourcing Decisions from Staging to Final.
+   */
+
+  SP_M3_MERGE_PR_DECISIONS: `
+    CREATE OR REPLACE PROCEDURE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.SP_M3_MERGE_PR_DECISIONS\`()
+    BEGIN
+      -- ========================================================================================
+      -- 1. IDENTIFY THE BATCH (Latest Truth)
+      -- ========================================================================================
+      CREATE TEMP TABLE Batch_Staging AS
+      SELECT * FROM (
+        SELECT 
+          *,
+          -- 🟢 FIX: Partition by PR_STAGING_ID (PK) & Order by UPDATED_AT
+          ROW_NUMBER() OVER(PARTITION BY PR_STAGING_ID ORDER BY UPDATED_AT DESC) as rn
+        FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.PR_Staging\`
+        WHERE VALIDATION_STATUS = 'PENDING'
+      )
+      WHERE rn = 1;
+
+      -- ========================================================================================
+      -- 2. VALIDATION GATE
+      -- ========================================================================================
+      CREATE TEMP TABLE Batch_Validated AS
+      SELECT 
+        S.*,
+        CASE 
+          WHEN M.SUPPLIER_ID IS NULL THEN 'ERROR: Supplier ID not found in Master.'
+          WHEN S.QTY_TO_APPROVE <= 0 THEN 'ERROR: Quantity must be positive.'
+          ELSE 'VALID'
+        END as CHECK_RESULT
+      FROM Batch_Staging S
+      LEFT JOIN \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Supplier_Information\` M
+        ON S.SUPPLIER_ID = M.SUPPLIER_ID;
+
+      -- ========================================================================================
+      -- 3. REJECT BAD DATA
+      -- ========================================================================================
+      UPDATE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.PR_Staging\` T
+      SET 
+        VALIDATION_STATUS = 'ERROR',
+        VALIDATION_LOG = V.CHECK_RESULT,
+        UPDATED_AT = CURRENT_TIMESTAMP() -- 🟢 FIX: Use UPDATED_AT
+      FROM Batch_Validated V
+      WHERE T.PR_STAGING_ID = V.PR_STAGING_ID
+        AND V.CHECK_RESULT != 'VALID';
+
+      -- ========================================================================================
+      -- 4. MERGE TO FINAL (SCD Type 1)
+      -- ========================================================================================
+      MERGE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.PR_Final\` T
+      USING (SELECT * FROM Batch_Validated WHERE CHECK_RESULT = 'VALID') S
+      -- 🟢 FIX: Join on PR_FINAL_ID = PR_STAGING_ID (Both hold the original Draft ID)
+      ON T.PR_FINAL_ID = S.PR_STAGING_ID 
+
+      WHEN MATCHED THEN
+        UPDATE SET 
+          T.SUPPLIER_ID = S.SUPPLIER_ID,
+          T.SUPPLIER_NAME = S.SUPPLIER_NAME,
+          T.BOM_UPDATE = S.BOM_UPDATE,
+          T.QTY_APPROVED = S.QTY_TO_APPROVE,
+          T.FULFILLMENT_MODE = S.FULFILLMENT_MODE,
+          T.FINAL_UNIT_PRICE = S.FINAL_UNIT_PRICE,
+          T.REQUESTED_DELIVERY_DATE = S.REQUESTED_DELIVERY_DATE,
+          T.VPO = S.VPO,
+          
+          -- 🟢 FIX: Audit Columns
+          T.UPDATED_BY = S.UPDATED_BY,
+          T.UPDATED_AT = S.UPDATED_AT, 
+          
+          T.CONSOLIDATION_STATUS = 'OPEN' 
+
+      WHEN NOT MATCHED THEN
+        INSERT (
+          PR_FINAL_ID, -- 🟢 FIX: Maps from Staging ID
+          SUPPLIER_ID, 
+          SUPPLIER_NAME, 
+          BOM_UPDATE, 
+          QTY_APPROVED, 
+          FULFILLMENT_MODE, 
+          FINAL_UNIT_PRICE, 
+          REQUESTED_DELIVERY_DATE, 
+          VPO, 
+          CONSOLIDATION_STATUS, 
+          UPDATED_BY, 
+          UPDATED_AT
+        )
+        VALUES (
+          S.PR_STAGING_ID, -- 🟢 FIX: Maps from Staging ID
+          S.SUPPLIER_ID,
+          S.SUPPLIER_NAME,
+          S.BOM_UPDATE,
+          S.QTY_TO_APPROVE,
+          S.FULFILLMENT_MODE,
+          S.FINAL_UNIT_PRICE,
+          S.REQUESTED_DELIVERY_DATE,
+          S.VPO,
+          'OPEN',
+          S.UPDATED_BY,
+          S.UPDATED_AT
+        );
+
+      -- ========================================================================================
+      -- 5. CLOSE OUT STAGING
+      -- ========================================================================================
+      UPDATE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.PR_Staging\` T
+      SET 
+        VALIDATION_STATUS = 'PROCESSED',
+        VALIDATION_LOG = 'Promoted to Final'
+      FROM Batch_Validated V
+      WHERE T.PR_STAGING_ID = V.PR_STAGING_ID
+        AND V.CHECK_RESULT = 'VALID';
+    END;
+  `,
+
+  // =========================================================
+  // 🚚 M4: EXECUTION ENGINE (Stock Count Logic)
+  // =========================================================
+  SP_M4_FILTER: `
+      CREATE OR REPLACE PROCEDURE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.SP_M4_FILTER\`()
+      BEGIN
+        -- 1. CLEAN SLATE
+        TRUNCATE TABLE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Stock_Count_Staging\`;
+
+        -- 2. ATOMIC SNAPSHOT AGGREGATION (Last Batch Wins)
+        INSERT INTO \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Stock_Count_Staging\` 
+        (STAGING_ID, UPLOAD_BATCH_ID, BOM_UPDATE, BOM_VIETNAMESE_DESCRIPTION, TOTAL_COUNT_QTY, SNAPSHOT_DATE)
+        SELECT
+          GENERATE_UUID(),
+          ANY_VALUE(U.UPLOAD_BATCH_ID), 
+          U.RAW_BOM_UPDATE,
+          ANY_VALUE(U.BOM_VIETNAMESE_DESCRIPTION),
+          SUM(CAST(U.RAW_QTY AS FLOAT64)), 
+          
+          -- 🟢 CRITICAL FIX: Convert UPLOADED_AT (Timestamp) -> SNAPSHOT_DATE (Business Date)
+          -- This defines the "Monday" for the entire batch.
+          CAST(MAX(U.UPLOADED_AT) AS DATE)
+          
+        FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Stock_Count_Upload\` U
+        WHERE U.UPLOAD_BATCH_ID = (
+            -- Last Batch Wins Logic using UPLOADED_AT
+            SELECT UPLOAD_BATCH_ID 
+            FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Stock_Count_Upload\` 
+            ORDER BY UPLOADED_AT DESC 
+            LIMIT 1
+        )
+        AND U.RAW_BOM_UPDATE IS NOT NULL 
+        AND U.RAW_BOM_UPDATE != ''
+        GROUP BY U.RAW_BOM_UPDATE;
+      END;
+  `,
+
+  SP_M4_VARIANCE_CALC: `
+      CREATE OR REPLACE PROCEDURE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.SP_M4_VARIANCE_CALC\`()
+      BEGIN
+         -- 1. LOGGING THE TRUTH
+         -- In Phase 2, we mainly focus on capturing the Snapshot.
+         -- The "Verdict" logic (Theft vs Delay) will be fully enabled in Phase 3
+         -- when we have reliable PO data to compare against.
+         
+         INSERT INTO \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Inventory_Variance_Log\`
+         (VARIANCE_ID, SNAPSHOT_DATE, BOM_UPDATE, VARIANCE_CATEGORY, LOGGED_AT)
+         SELECT
+           GENERATE_UUID(),
+           SNAPSHOT_DATE,
+           BOM_UPDATE,
+           'NORMAL', -- Default verdict for Phase 2
+           CURRENT_TIMESTAMP()
+         FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Stock_Count_Staging\`;
+      END;
+  `,
+
+  SP_M4_JANITOR: `
+      CREATE OR REPLACE PROCEDURE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.SP_M4_JANITOR\`()
+      BEGIN
+        -- 1. IDENTIFY LATE POs
+        -- Rule: If ETA was > 7 days ago, we assume the truck arrived 
+        -- and the items were counted in the Stock Count we just processed.
+        UPDATE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.PO_Line_Tracking\`
+        SET 
+          STATUS = 'ASSUMED_RECEIVED',
+          IS_ACTIVE = FALSE,
+          CLOSURE_REASON = 'AUTO_JANITOR_OVERDUE',
+          LAST_UPDATED_AT = CURRENT_TIMESTAMP()
+        WHERE 
+          IS_ACTIVE = TRUE
+          -- 🟢 FIX: Use DATE_SUB instead of TIMESTAMP_SUB
+          -- This compares DATE <= DATE (Apples to Apples)
+          AND CURRENT_ETA <= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY);
+      END;
+  `,
+
+  /* [FILE: SQL_Vault.gs - Update M4 Section] */
+  SP_M4_RESET_STOCK: `
+      CREATE OR REPLACE PROCEDURE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.SP_M4_RESET_STOCK\`()
+      BEGIN
+        -- 1. WIPE THE SLATE
+        TRUNCATE TABLE \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Stock_Data\`;
+
+        -- 2. INSERT NEW TRUTH
+        INSERT INTO \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Stock_Data\`
+        (
+          STOCK_ID, 
+          BOM_UPDATE, 
+          BOM_VIETNAMESE_DESCRIPTION,
+          INVENTORY_QTY, 
+          SNAPSHOT_DATE, 
+          FULFILLMENT_MODE, 
+          UPDATED_BY,
+          UPDATED_AT
+        )
+        SELECT
+          GENERATE_UUID(),
+          S.BOM_UPDATE,
+          S.BOM_VIETNAMESE_DESCRIPTION,
+          S.TOTAL_COUNT_QTY,
+          
+          -- STRICT DATE: Direct mapping from Staging
+          S.SNAPSHOT_DATE, 
+          
+          -- 🟢 CRITICAL FIX: Robust, Case-Insensitive Privacy Check
+          -- Matches the logic in SP_SPLIT_BATCH_GATE
+          CASE 
+            WHEN LOWER(TRIM(M.MAIN_GROUP)) = 'bao bì' THEN 'PRIVATE'
+            ELSE 'PUBLIC'
+          END,
+          
+          'MONDAY_PROTOCOL',
+          CURRENT_TIMESTAMP()
+          
+        FROM \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.Stock_Count_Staging\` S
+        LEFT JOIN \`${ENV.PROJECT_ID}.${ENV.DATASET_ID}.BOM_Data\` M 
+          ON S.BOM_UPDATE = M.BOM_UPDATE;
+      END;
+  `
+
+};
+
+/**
+ * Public Accessor
+ */
+function getSQLVault() {
+  return SQL_VAULT;
+}
